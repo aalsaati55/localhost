@@ -1,0 +1,45 @@
+[package]
+name = "localhost"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name <your.email@example.com>"]
+description = "A custom HTTP/1.1 server implementation in Rust"
+
+[dependencies]
+# For system calls like epoll
+libc = "0.2"
+
+# For TOML configuration parsing
+toml = "0.8"
+
+# For serialization/deserialization of config
+serde = { version = "1.0", features = ["derive"] }
+
+# For MIME type detection
+mime_guess = "2.0"
+
+# For URL encoding/decoding
+percent-encoding = "2.3"
+
+# For time operations (timeouts, logging)
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+# For testing
+tempfile = "3.8"
+
+[profile.release]
+# Optimize for performance and size
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+# Keep debug info for development
+debug = true
+opt-level = 0
+
+[[bin]]
+name = "localhost"
+path = "src/main.rs"
