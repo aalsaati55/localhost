@@ -483,6 +483,11 @@ impl Server {
     
     /// Handle GET requests
     fn handle_get_request(path: &str) -> String {
+        // Check if this is a CGI request
+        if path.starts_with("/cgi-bin/") {
+            return Self::handle_cgi_request(path, "GET", "");
+        }
+        
         // Default to index.html for root path
         let file_path = if path == "/" {
             "/index.html"
@@ -494,6 +499,12 @@ impl Server {
     
     /// Handle POST requests
     fn handle_post_request(path: &str, request_str: &str) -> String {
+        // Check if this is a CGI request
+        if path.starts_with("/cgi-bin/") {
+            let body = Self::extract_request_body(request_str);
+            return Self::handle_cgi_request(path, "POST", &body);
+        }
+        
         match path {
             "/upload" => Self::handle_upload_request(request_str),
             _ => Self::generate_error_response(404, "Not Found"),
@@ -565,6 +576,94 @@ impl Server {
                 )
             }
             Err(_) => Self::generate_error_response(500, "Internal Server Error - Cannot create file"),
+        }
+    }
+    
+    /// Handle CGI script execution
+    fn handle_cgi_request(path: &str, method: &str, body: &str) -> String {
+        use std::process::{Command, Stdio};
+        use std::io::Write;
+        
+        // Extract script name from path (e.g., "/cgi-bin/test.py" -> "test.py")
+        let script_name = path.strip_prefix("/cgi-bin/").unwrap_or("");
+        if script_name.is_empty() {
+            return Self::generate_error_response(404, "Not Found");
+        }
+        
+        // Check if script exists
+        let script_path = format!("cgi-bin/{}", script_name);
+        if !std::path::Path::new(&script_path).exists() {
+            return Self::generate_error_response(404, "CGI Script Not Found");
+        }
+        
+        // Determine interpreter based on file extension
+        let interpreter = if script_name.ends_with(".py") {
+            "python"
+        } else if script_name.ends_with(".pl") {
+            "perl"
+        } else if script_name.ends_with(".sh") {
+            "bash"
+        } else {
+            return Self::generate_error_response(500, "Unsupported CGI Script Type");
+        };
+        
+        // Set up CGI environment variables
+        let mut cmd = Command::new(interpreter);
+        cmd.arg(&script_path)
+            .env("REQUEST_METHOD", method)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("CONTENT_TYPE", "application/x-www-form-urlencoded")
+            .env("SCRIPT_NAME", path)
+            .env("PATH_INFO", "")
+            .env("QUERY_STRING", "")
+            .env("SERVER_NAME", "localhost")
+            .env("SERVER_PORT", "8082")
+            .env("SERVER_PROTOCOL", "HTTP/1.1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        
+        // Execute the CGI script
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Send POST data to script's stdin if present
+                if !body.is_empty() {
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        let _ = stdin.write_all(body.as_bytes());
+                    }
+                }
+                
+                // Wait for script to complete and get output
+                match child.wait_with_output() {
+                    Ok(output) => {
+                        if output.status.success() {
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            
+                            // Check if output contains HTTP headers
+                            if stdout.contains("Content-Type:") {
+                                // CGI script provided headers - use as-is
+                                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{}", stdout)
+                            } else {
+                                // No headers - add default HTML headers
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
+                                    stdout.len(),
+                                    stdout
+                                )
+                            }
+                        } else {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            eprintln!("CGI script error - stderr: {}", stderr);
+                            eprintln!("CGI script error - stdout: {}", stdout);
+                            eprintln!("CGI script exit code: {:?}", output.status.code());
+                            Self::generate_error_response(500, &format!("CGI Script Failed: {}", stderr))
+                        }
+                    }
+                    Err(_) => Self::generate_error_response(500, "CGI Script Timeout"),
+                }
+            }
+            Err(_) => Self::generate_error_response(500, "Cannot Execute CGI Script"),
         }
     }
     
