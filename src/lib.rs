@@ -48,6 +48,7 @@ pub mod tests {
 }
 
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 
 // Cross-platform socket handle function
 #[cfg(windows)]
@@ -452,6 +453,76 @@ impl Server {
             active_connections: self.connections.connection_count(),
             listeners: self.listeners.len(),
             running: self.running,
+        }
+    }
+    
+    /// Extract the request path from the HTTP request string
+    fn extract_request_path(request_str: &str) -> String {
+        // Parse the first line: "GET /path HTTP/1.1"
+        let lines: Vec<&str> = request_str.lines().collect();
+        if let Some(first_line) = lines.first() {
+            let parts: Vec<&str> = first_line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let path = parts[1];
+                // Default to index.html for root path
+                if path == "/" {
+                    return "/index.html".to_string();
+                }
+                return path.to_string();
+            }
+        }
+        "/index.html".to_string()
+    }
+    
+    /// Generate a response based on the requested path
+    fn generate_file_response(path: &str) -> String {
+        use std::fs;
+        
+        // Remove leading slash and construct file path
+        let file_path = if path.starts_with('/') {
+            format!("www{}", path)
+        } else {
+            format!("www/{}", path)
+        };
+        
+        // Check if file exists and read it
+        match fs::read_to_string(&file_path) {
+            Ok(content) => {
+                let content_type = Self::get_content_type(&file_path);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {}\r\nConnection: close\r\n\r\n{}",
+                    content.len(),
+                    content_type,
+                    content
+                )
+            }
+            Err(_) => {
+                // File not found - return 404
+                let not_found_body = "404 - File Not Found";
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                    not_found_body.len(),
+                    not_found_body
+                )
+            }
+        }
+    }
+    
+    /// Get content type based on file extension
+    fn get_content_type(file_path: &str) -> &'static str {
+        let path = Path::new(file_path);
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("html") | Some("htm") => "text/html",
+            Some("css") => "text/css",
+            Some("js") => "application/javascript",
+            Some("json") => "application/json",
+            Some("png") => "image/png",
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("svg") => "image/svg+xml",
+            Some("ico") => "image/x-icon",
+            Some("txt") => "text/plain",
+            _ => "text/plain",
         }
     }
 }
