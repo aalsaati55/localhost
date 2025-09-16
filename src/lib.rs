@@ -51,25 +51,15 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 
 // Cross-platform socket handle function
-#[cfg(windows)]
-fn get_socket_handle(stream: &TcpStream) -> RawHandle {
-    use std::os::windows::io::AsRawSocket;
-    stream.as_raw_socket() as RawHandle
-}
-
-#[cfg(unix)]
-fn get_socket_handle(stream: &TcpStream) -> RawHandle {
-    use std::os::unix::io::AsRawFd;
-    stream.as_raw_fd() as RawHandle
-}
 use std::time::Duration;
 use std::collections::HashMap;
 use crate::net::RawHandle;
 pub use crate::config::{Config, ServerConfig};
 use crate::errors::{ServerError, Result};
-use crate::net::{NetworkManager};
 use crate::conn::{Connection, ConnectionManager};
 use crate::epoll::{EventManager, IOEvents, IOEvent};
+use crate::net::NetworkManager;
+use crate::session::SessionManager;
 use crate::http::{HttpRequest, HttpResponse, StatusCode};
 
 /// Main HTTP server
@@ -78,6 +68,7 @@ pub struct Server {
     listeners: HashMap<RawHandle, (TcpListener, ServerConfig)>,
     connections: ConnectionManager,
     event_manager: EventManager,
+    session_manager: SessionManager,
     running: bool,
 }
 
@@ -86,12 +77,14 @@ impl Server {
     pub fn new(config: Config) -> Result<Self> {
         let connections = ConnectionManager::new(30); // 30 second timeout
         let event_manager = EventManager::new()?;
+        let session_manager = SessionManager::new(3600); // 1 hour session duration
         
         Ok(Self {
             config,
             listeners: HashMap::new(),
             connections,
             event_manager,
+            session_manager,
             running: false,
         })
     }
@@ -196,16 +189,16 @@ impl Server {
             println!("🔗 This is a connection handle - processing connection events");
             
             // Handle existing connection events
-            if let Some(conn) = self.connections.get_connection_mut(handle) {
-                if event.events.readable {
-                    Self::handle_connection_read_inline(conn)?;
-                }
-                
-                if event.events.writable {
-                    Self::handle_connection_write_inline(conn)?;
-                }
-                
-                if event.events.error {
+            if event.events.readable {
+                self.handle_connection_read(handle)?;
+            }
+            
+            if event.events.writable {
+                self.handle_connection_write(handle)?;
+            }
+            
+            if event.events.error {
+                if let Some(conn) = self.connections.get_connection_mut(handle) {
                     conn.state = crate::conn::ConnectionState::Closing;
                 }
             }
@@ -224,7 +217,7 @@ impl Server {
                 println!("✅ New connection accepted from {}", addr);
                 
                 // Create connection with proper parameters
-                let handle = get_socket_handle(&stream);
+                let handle = NetworkManager::get_handle(&stream);
                 let conn = Connection::new(stream, addr, handle);
                 
                 // Store connection
@@ -234,9 +227,7 @@ impl Server {
                 self.event_manager.add_handle(handle, IOEvents::read_write())?;
                 
                 // Immediately try to process this connection
-                if let Some(conn) = self.connections.get_connection_mut(handle) {
-                    Self::handle_connection_read_inline(conn)?;
-                }
+                self.handle_connection_read(handle)?;
                 
                 return Ok(());
             }
@@ -247,91 +238,67 @@ impl Server {
         }
     }
     
-    /// Handle read event on a connection (inline version)
-    fn handle_connection_read_inline(conn: &mut Connection) -> Result<()> {
+    /// Handle read event on a connection by handle
+    fn handle_connection_read(&mut self, handle: RawHandle) -> Result<()> {
         let mut buffer = [0u8; 4096];
         
-        match NetworkManager::read_from_stream(&mut conn.stream, &mut buffer)? {
-            Some(0) => {
-                // Connection closed by client
-                conn.state = crate::conn::ConnectionState::Closing;
-                Ok(())
+        if let Some(conn) = self.connections.get_connection_mut(handle) {
+            match NetworkManager::read_from_stream(&mut conn.stream, &mut buffer)? {
+                Some(0) => {
+                    conn.state = crate::conn::ConnectionState::Closing;
+                }
+                Some(n) => {
+                    conn.add_read_data(&buffer[..n]);
+                    println!("📥 Received {} bytes from client", n);
+                    
+                    let request_str = String::from_utf8_lossy(&buffer[..n]);
+                    let (method, path) = Self::parse_request_line(&request_str);
+                    
+                    // Drop the connection borrow before calling handle_request
+                    drop(conn);
+                    let response = self.handle_request(&method, &path, &request_str);
+                    
+                    // Get connection again for writing response
+                    if let Some(conn) = self.connections.get_connection_mut(handle) {
+                        match NetworkManager::write_to_stream(&mut conn.stream, response.as_bytes())? {
+                            Some(bytes_written) => {
+                                println!("📤 Sent {} bytes response to client", bytes_written);
+                                conn.state = crate::conn::ConnectionState::Closing;
+                            }
+                            None => {
+                                println!("⚠️ Could not write response");
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
-            Some(n) => {
-                // Add data to connection buffer
-                conn.add_read_data(&buffer[..n]);
-                println!("📥 Received {} bytes from client", n);
-                
-                // Parse the HTTP request
-                let request_str = String::from_utf8_lossy(&buffer[..n]);
-                let (method, path) = Self::parse_request_line(&request_str);
-                
-                // Generate response based on method and path
-                let response = Self::handle_request(&method, &path, &request_str);
-                
-                // Write response directly to stream
-                match NetworkManager::write_to_stream(&mut conn.stream, response.as_bytes())? {
-                    Some(bytes_written) => {
-                        println!("📤 Sent {} bytes response to client", bytes_written);
+        }
+        Ok(())
+    }
+    
+    /// Handle write event on a connection by handle
+    fn handle_connection_write(&mut self, handle: RawHandle) -> Result<()> {
+        if let Some(conn) = self.connections.get_connection_mut(handle) {
+            if let Some(data) = conn.get_write_data() {
+                let data_clone = data.to_vec();
+                match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
+                    Ok(Some(bytes_written)) => {
+                        conn.mark_bytes_written(bytes_written);
+                        println!("Wrote {} bytes to {}", bytes_written, conn.addr);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("Write error to {}: {}", conn.addr, e);
                         conn.state = crate::conn::ConnectionState::Closing;
                     }
-                    None => {
-                        println!("⚠️ Could not write response");
-                    }
-                }
-                
-                Ok(())
-            }
-            None => {
-                // No data available right now
-                Ok(())
-            }
-        }
-    }
-    
-    /// Handle write event on a connection (inline version)
-    fn handle_connection_write_inline(conn: &mut Connection) -> Result<()> {
-        if let Some(data) = conn.get_write_data() {
-            let data_clone = data.to_vec();
-            match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
-                Ok(Some(bytes_written)) => {
-                    conn.mark_bytes_written(bytes_written);
-                    println!("Wrote {} bytes to {}", bytes_written, conn.addr);
-                }
-                Ok(None) => {
-                    // Would block, socket buffer full
-                }
-                Err(e) => {
-                    eprintln!("Write error to {}: {}", conn.addr, e);
-                    conn.state = crate::conn::ConnectionState::Closing;
                 }
             }
         }
-        
         Ok(())
     }
     
-    /// Handle write event on a connection
-    fn handle_connection_write(&mut self, conn: &mut Connection) -> Result<()> {
-        if let Some(data) = conn.get_write_data() {
-            let data_clone = data.to_vec();
-            match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
-                Ok(Some(bytes_written)) => {
-                    conn.mark_bytes_written(bytes_written);
-                    println!("Wrote {} bytes to {}", bytes_written, conn.addr);
-                }
-                Ok(None) => {
-                    // Would block, socket buffer full
-                }
-                Err(e) => {
-                    eprintln!("Write error to {}: {}", conn.addr, e);
-                    conn.state = crate::conn::ConnectionState::Closing;
-                }
-            }
-        }
-        
-        Ok(())
-    }
+    
     
     /// Process connections that are ready for request processing
     fn process_ready_connections(&mut self) -> Result<()> {
@@ -472,7 +439,7 @@ impl Server {
     }
     
     /// Handle HTTP request based on method and path
-    fn handle_request(method: &str, path: &str, request_str: &str) -> String {
+    fn handle_request(&mut self, method: &str, path: &str, request_str: &str) -> String {
         match method {
             "GET" => Self::handle_get_request(path),
             "POST" => Self::handle_post_request(path, request_str),
