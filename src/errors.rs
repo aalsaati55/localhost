@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::error::Error;
 
 /// Result type used throughout the server
 pub type Result<T> = std::result::Result<T, ServerError>;
@@ -42,6 +43,15 @@ pub enum ServerError {
     
     /// Bad request
     BadRequest(String),
+    
+    /// Network-related errors
+    NetworkError(String),
+    
+    /// Request parsing errors
+    ParseError(String),
+    
+    /// System call errors
+    SystemError(String),
 }
 
 impl fmt::Display for ServerError {
@@ -59,6 +69,9 @@ impl fmt::Display for ServerError {
             ServerError::NotFound => write!(f, "Not found"),
             ServerError::MethodNotAllowed => write!(f, "Method not allowed"),
             ServerError::BadRequest(msg) => write!(f, "Bad request: {}", msg),
+            ServerError::NetworkError(msg) => write!(f, "Network error: {}", msg),
+            ServerError::ParseError(msg) => write!(f, "Parse error: {}", msg),
+            ServerError::SystemError(msg) => write!(f, "System error: {}", msg),
         }
     }
 }
@@ -86,6 +99,9 @@ impl ServerError {
             ServerError::MethodNotAllowed => 405,
             ServerError::RequestTooLarge => 413,
             ServerError::Timeout => 408,
+            ServerError::NetworkError(_) => 500,
+            ServerError::ParseError(_) => 400,
+            ServerError::SystemError(_) => 500,
             _ => 500, // Internal server error for everything else
         }
     }
@@ -98,6 +114,9 @@ impl ServerError {
             ServerError::MethodNotAllowed => "Method Not Allowed",
             ServerError::RequestTooLarge => "Request Entity Too Large",
             ServerError::Timeout => "Request Timeout",
+            ServerError::NetworkError(_) => "Internal Server Error",
+            ServerError::ParseError(_) => "Bad Request",
+            ServerError::SystemError(_) => "Internal Server Error",
             _ => "Internal Server Error",
         }
     }

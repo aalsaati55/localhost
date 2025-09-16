@@ -4,63 +4,462 @@
 //! single-threaded, event-driven connection handling.
 
 // Core modules
-pub mod config;      // Configuration parsing from TOML
-pub mod epoll;       // Epoll wrapper for event-driven I/O
-pub mod net;         // Network utilities and socket management
-pub mod conn;        // Connection state management
-pub mod timer;       // Timeout handling
-pub mod session;     // Session and cookie management
-pub mod errors;      // Error types and handling
-pub mod util;        // Utility functions
+pub mod config;
+pub mod errors;
+pub mod net;
+pub mod conn;
+pub mod epoll;
 
-// HTTP protocol implementation
+// HTTP protocol modules
 pub mod http {
-    pub mod request;   // HTTP request parsing
-    pub mod response;  // HTTP response building
-    pub mod headers;   // Header management
-    pub mod status;    // HTTP status codes
+    pub mod headers;
+    pub mod request;
+    pub mod response;
+    pub mod status;
+    
+    pub use headers::Headers;
+    pub use request::{HttpRequest, HttpMethod, HttpVersion};
+    pub use response::HttpResponse;
+    pub use status::StatusCode;
 }
 
-// Request handlers
+// Handler modules
 pub mod handlers {
-    pub mod static_;   // Static file serving
-    pub mod upload;    // File upload handling
-    pub mod cgi;       // CGI script execution
+    pub mod static_;
+    pub mod cgi;
 }
 
-// Routing system
+// Router module
 pub mod router {
-    pub mod route;     // Route definitions
-    pub mod matcher;   // Route matching logic
+    pub mod matcher;
+    pub mod route;
 }
 
-// Testing modules
+// Utility modules
+pub mod util;
+pub mod timer;
+pub mod session;
+
+// Test modules
 #[cfg(test)]
 pub mod tests {
     pub mod integration;
     pub mod stress;
 }
 
-// Re-export main types for easy access
-pub use config::Config;
-pub use errors::{ServerError, Result};
+use std::net::{TcpListener, TcpStream};
 
-/// Main server struct that holds all the state
+// Cross-platform socket handle function
+#[cfg(windows)]
+fn get_socket_handle(stream: &TcpStream) -> RawHandle {
+    use std::os::windows::io::AsRawSocket;
+    stream.as_raw_socket() as RawHandle
+}
+
+#[cfg(unix)]
+fn get_socket_handle(stream: &TcpStream) -> RawHandle {
+    use std::os::unix::io::AsRawFd;
+    stream.as_raw_fd() as RawHandle
+}
+use std::time::Duration;
+use std::collections::HashMap;
+use crate::net::RawHandle;
+pub use crate::config::{Config, ServerConfig};
+use crate::errors::{ServerError, Result};
+use crate::net::{NetworkManager};
+use crate::conn::{Connection, ConnectionManager};
+use crate::epoll::{EventManager, IOEvents, IOEvent};
+use crate::http::{HttpRequest, HttpResponse, StatusCode};
+
+/// Main HTTP server
 pub struct Server {
     config: Config,
-    // We'll add more fields as we build them
+    listeners: HashMap<RawHandle, (TcpListener, ServerConfig)>,
+    connections: ConnectionManager,
+    event_manager: EventManager,
+    running: bool,
 }
 
 impl Server {
     /// Create a new server with the given configuration
     pub fn new(config: Config) -> Result<Self> {
-        Ok(Server { config })
+        let connections = ConnectionManager::new(30); // 30 second timeout
+        let event_manager = EventManager::new()?;
+        
+        Ok(Self {
+            config,
+            listeners: HashMap::new(),
+            connections,
+            event_manager,
+            running: false,
+        })
     }
-
-    /// Start the server (we'll implement this later)
+    
+    /// Start the server
     pub fn run(&mut self) -> Result<()> {
-        println!("Server starting...");
-        // TODO: Implement the main event loop
+        println!("Starting HTTP server...");
+        
+        // Create listeners for each server in config
+        self.setup_listeners()?;
+        
+        // Start the event loop
+        self.event_manager.start();
+        self.running = true;
+        
+        println!("Server started successfully!");
+        println!("Listening on {} server(s)", self.listeners.len());
+        
+        // Main event loop
+        self.event_loop()
+    }
+    
+    /// Setup TCP listeners for all configured servers
+    fn setup_listeners(&mut self) -> Result<()> {
+        for server_config in &self.config.servers {
+            let addr = format!("{}:{}", server_config.host, server_config.port);
+            println!("🔌 Attempting to bind to {}", addr);
+            
+            let listener = NetworkManager::create_listener(&addr)?;
+            let local_addr = listener.local_addr()
+                .map_err(|e| ServerError::NetworkError(format!("Failed to get local address: {}", e)))?;
+            
+            println!("✅ Successfully bound to {}", local_addr);
+            
+            let handle = NetworkManager::get_listener_handle(&listener);
+            
+            // Add listener to event manager
+            self.event_manager.add_handle(handle, IOEvents::readable())?;
+            println!("📡 Added listener to event manager with handle: {:?}", handle);
+            
+            // Store listener with its config
+            self.listeners.insert(handle, (listener, server_config.clone()));
+        }
+        
+        println!("🎯 All {} listeners configured successfully", self.listeners.len());
         Ok(())
     }
+    
+    /// Main event loop
+    fn event_loop(&mut self) -> Result<()> {
+        let timeout = Duration::from_millis(100);
+        
+        println!("Event loop started, waiting for connections...");
+        
+        while self.running {
+            // Wait for events
+            let events = self.event_manager.wait_for_events(Some(timeout))?;
+            
+            if !events.is_empty() {
+                println!("Received {} events", events.len());
+            }
+            
+            // Process each event
+            for event in events {
+                if let Err(e) = self.handle_event(event) {
+                    eprintln!("Error handling event: {}", e);
+                    // Continue processing other events
+                }
+            }
+            
+            // Clean up timed out connections
+            self.cleanup_connections();
+            
+            // Process ready connections
+            self.process_ready_connections()?;
+        }
+        
+        Ok(())
+    }
+    
+    fn handle_event(&mut self, event: IOEvent) -> Result<()> {
+        let handle = event.handle;
+        println!("🔄 Handling event for handle: {:?}, readable: {}, writable: {}", 
+                 handle, event.events.readable, event.events.writable);
+        
+        // Check if this is a listener (new connection)
+        if self.listeners.contains_key(&handle) {
+            println!("📡 This is a listener handle");
+            if event.events.readable {
+                println!("🔍 Attempting to accept connection...");
+                // Clone the listener and config to avoid borrow issues
+                let (listener, server_config) = self.listeners.get(&handle).unwrap();
+                let listener = listener.try_clone().map_err(|e| ServerError::NetworkError(format!("Failed to clone listener: {}", e)))?;
+                let server_config = server_config.clone();
+                self.accept_new_connection(&listener, &server_config)?;
+            }
+            return Ok(());
+        }
+        
+        // Check if this is an existing connection
+        if self.connections.get_connection(handle).is_some() {
+            println!("🔗 This is a connection handle - processing connection events");
+            
+            // Handle existing connection events
+            if let Some(conn) = self.connections.get_connection_mut(handle) {
+                if event.events.readable {
+                    Self::handle_connection_read_inline(conn)?;
+                }
+                
+                if event.events.writable {
+                    Self::handle_connection_write_inline(conn)?;
+                }
+                
+                if event.events.error {
+                    conn.state = crate::conn::ConnectionState::Closing;
+                }
+            }
+        } else {
+            println!("⚠️  Unknown handle: {:?} - not a listener or connection", handle);
+        }
+        
+        Ok(())
+    }  
+    
+    /// Accept new connections from a listener with retry logic
+    fn accept_new_connection(&mut self, listener: &TcpListener, _server_config: &ServerConfig) -> Result<()> {
+        // Try once to accept connection - don't spam with retries
+        match NetworkManager::accept_connection(listener)? {
+            Some((stream, addr)) => {
+                println!("✅ New connection accepted from {}", addr);
+                
+                // Create connection with proper parameters
+                let handle = get_socket_handle(&stream);
+                let conn = Connection::new(stream, addr, handle);
+                
+                // Store connection
+                self.connections.add_connection(conn);
+                
+                // Add to event manager for monitoring
+                self.event_manager.add_handle(handle, IOEvents::read_write())?;
+                
+                // Immediately try to process this connection
+                if let Some(conn) = self.connections.get_connection_mut(handle) {
+                    Self::handle_connection_read_inline(conn)?;
+                }
+                
+                return Ok(());
+            }
+            None => {
+                // No pending connections - this is normal, don't spam logs
+                return Ok(());
+            }
+        }
+    }
+    
+    /// Handle read event on a connection (inline version)
+    fn handle_connection_read_inline(conn: &mut Connection) -> Result<()> {
+        let mut buffer = [0u8; 4096];
+        
+        match NetworkManager::read_from_stream(&mut conn.stream, &mut buffer)? {
+            Some(0) => {
+                // Connection closed by client
+                conn.state = crate::conn::ConnectionState::Closing;
+                Ok(())
+            }
+            Some(n) => {
+                // Add data to connection buffer
+                conn.add_read_data(&buffer[..n]);
+                println!("📥 Received {} bytes from client", n);
+                
+                // Parse the HTTP request to get the path
+                let request_str = String::from_utf8_lossy(&buffer[..n]);
+                let path = Self::extract_request_path(&request_str);
+                
+                // Generate response based on the requested path
+                let response = Self::generate_file_response(&path);
+                
+                // Write response directly to stream
+                match NetworkManager::write_to_stream(&mut conn.stream, response.as_bytes())? {
+                    Some(bytes_written) => {
+                        println!("📤 Sent {} bytes response to client", bytes_written);
+                        conn.state = crate::conn::ConnectionState::Closing;
+                    }
+                    None => {
+                        println!("⚠️ Could not write response");
+                    }
+                }
+                
+                Ok(())
+            }
+            None => {
+                // No data available right now
+                Ok(())
+            }
+        }
+    }
+    
+    /// Handle write event on a connection (inline version)
+    fn handle_connection_write_inline(conn: &mut Connection) -> Result<()> {
+        if let Some(data) = conn.get_write_data() {
+            let data_clone = data.to_vec();
+            match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
+                Ok(Some(bytes_written)) => {
+                    conn.mark_bytes_written(bytes_written);
+                    println!("Wrote {} bytes to {}", bytes_written, conn.addr);
+                }
+                Ok(None) => {
+                    // Would block, socket buffer full
+                }
+                Err(e) => {
+                    eprintln!("Write error to {}: {}", conn.addr, e);
+                    conn.state = crate::conn::ConnectionState::Closing;
+                }
+            }
+        }
+        
+        Ok(())
+    }
+    
+    /// Handle write event on a connection
+    fn handle_connection_write(&mut self, conn: &mut Connection) -> Result<()> {
+        if let Some(data) = conn.get_write_data() {
+            let data_clone = data.to_vec();
+            match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
+                Ok(Some(bytes_written)) => {
+                    conn.mark_bytes_written(bytes_written);
+                    println!("Wrote {} bytes to {}", bytes_written, conn.addr);
+                }
+                Ok(None) => {
+                    // Would block, socket buffer full
+                }
+                Err(e) => {
+                    eprintln!("Write error to {}: {}", conn.addr, e);
+                    conn.state = crate::conn::ConnectionState::Closing;
+                }
+            }
+        }
+        
+        Ok(())
+    }
+    
+    /// Process connections that are ready for request processing
+    fn process_ready_connections(&mut self) -> Result<()> {
+        let ready_handles = self.connections.get_ready_connections();
+        
+        for handle in ready_handles {
+            // Get the request first to avoid borrowing issues
+            let request = if let Some(conn) = self.connections.get_connection_mut(handle) {
+                conn.current_request.take()
+            } else {
+                None
+            };
+            
+            if let Some(request) = request {
+                // Process request without borrowing conn
+                let response = self.process_request_standalone(request, handle)?;
+                
+                // Set response
+                if let Some(conn) = self.connections.get_connection_mut(handle) {
+                    conn.set_response(response);
+                    
+                    // Update event manager to monitor for write events
+                    self.event_manager.modify_handle(handle, IOEvents::read_write())?;
+                }
+            }
+        }
+        
+        Ok(())
+    }
+    
+    /// Process an HTTP request and generate a response
+    fn process_request(&self, request: HttpRequest, conn: &Connection) -> Result<HttpResponse> {
+        println!("Processing {} {} from {}", request.method, request.path, conn.addr);
+        
+        // For now, return a simple response
+        // TODO: Implement proper routing and handlers
+        let response = match request.path.as_str() {
+            "/" => HttpResponse::html(
+                StatusCode::OK,
+                "<html><body><h1>Welcome to Localhost Server!</h1><p>Your Rust HTTP server is working!</p></body></html>".to_string()
+            ),
+            "/hello" => HttpResponse::text(StatusCode::OK, "Hello, World!".to_string()),
+            _ => HttpResponse::html(
+                StatusCode::NOT_FOUND,
+                "<html><body><h1>404 Not Found</h1><p>The requested page was not found.</p></body></html>".to_string()
+            ),
+        };
+        
+        Ok(response)
+    }
+    
+    /// Process an HTTP request without borrowing connection
+    fn process_request_standalone(&self, request: HttpRequest, handle: RawHandle) -> Result<HttpResponse> {
+        // Get connection info for logging
+        let addr = if let Some(conn) = self.connections.get_connection(handle) {
+            conn.addr
+        } else {
+            "unknown".parse().unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap())
+        };
+        
+        println!("Processing {} {} from {}", request.method, request.path, addr);
+        
+        // For now, return a simple response
+        // TODO: Implement proper routing and handlers
+        let response = match request.path.as_str() {
+            "/" => HttpResponse::html(
+                StatusCode::OK,
+                "<html><body><h1>Welcome to Localhost Server!</h1><p>Your Rust HTTP server is working!</p></body></html>".to_string()
+            ),
+            "/hello" => HttpResponse::text(StatusCode::OK, "Hello, World!".to_string()),
+            _ => HttpResponse::html(
+                StatusCode::NOT_FOUND,
+                "<html><body><h1>404 Not Found</h1><p>The requested page was not found.</p></body></html>".to_string()
+            ),
+        };
+        
+        Ok(response)
+    }
+    
+    /// Clean up timed out and closed connections
+    fn cleanup_connections(&mut self) {
+        let timed_out = self.connections.get_timed_out_connections();
+        
+        for handle in timed_out {
+            if let Some(conn) = self.connections.remove_connection(handle) {
+                println!("Connection from {} timed out", conn.addr);
+                let _ = self.event_manager.remove_handle(handle);
+            }
+        }
+        
+        // Also clean up connections marked for closing
+        let all_handles: Vec<RawHandle> = self.connections.get_ready_connections()
+            .into_iter()
+            .chain(self.connections.get_write_ready_connections())
+            .collect();
+            
+        for handle in all_handles {
+            if let Some(conn) = self.connections.get_connection(handle) {
+                if conn.should_close() {
+                    if let Some(conn) = self.connections.remove_connection(handle) {
+                        println!("Connection from {} closed", conn.addr);
+                        let _ = self.event_manager.remove_handle(handle);
+                    }
+                }
+            }
+        }
+    }
+    
+    /// Stop the server
+    pub fn stop(&mut self) {
+        println!("Stopping server...");
+        self.running = false;
+        self.event_manager.stop();
+    }
+    
+    /// Get server statistics
+    pub fn stats(&self) -> ServerStats {
+        ServerStats {
+            active_connections: self.connections.connection_count(),
+            listeners: self.listeners.len(),
+            running: self.running,
+        }
+    }
+}
+
+/// Server statistics
+#[derive(Debug)]
+pub struct ServerStats {
+    pub active_connections: usize,
+    pub listeners: usize,
+    pub running: bool,
 }
