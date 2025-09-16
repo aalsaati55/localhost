@@ -476,6 +476,7 @@ impl Server {
         match method {
             "GET" => Self::handle_get_request(path),
             "POST" => Self::handle_post_request(path, request_str),
+            "DELETE" => Self::handle_delete_request(path),
             _ => Self::generate_error_response(405, "Method Not Allowed"),
         }
     }
@@ -499,18 +500,72 @@ impl Server {
         }
     }
     
+    /// Handle DELETE requests
+    fn handle_delete_request(path: &str) -> String {
+        use std::fs;
+        
+        // Only allow deletion from uploads directory for security
+        if !path.starts_with("/uploads/") {
+            return Self::generate_error_response(403, "Forbidden");
+        }
+        
+        // Remove leading slash and construct file path
+        let file_path = format!(".{}", path);
+        
+        match fs::remove_file(&file_path) {
+            Ok(_) => {
+                let response_body = format!("File {} deleted successfully", path);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )
+            }
+            Err(_) => Self::generate_error_response(404, "File Not Found"),
+        }
+    }
+    
     /// Handle file upload requests
     fn handle_upload_request(request_str: &str) -> String {
+        use std::fs;
+        use std::io::Write;
+        
         // Extract request body
         let body = Self::extract_request_body(request_str);
         
-        // For now, just return a success message
-        let response_body = format!("Upload received! Body length: {} bytes", body.len());
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        )
+        if body.is_empty() {
+            return Self::generate_error_response(400, "Bad Request - No data provided");
+        }
+        
+        // Generate unique filename with timestamp
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let filename = format!("upload_{}.txt", timestamp);
+        let file_path = format!("uploads/{}", filename);
+        
+        // Ensure uploads directory exists
+        if let Err(_) = fs::create_dir_all("uploads") {
+            return Self::generate_error_response(500, "Internal Server Error - Cannot create uploads directory");
+        }
+        
+        // Save the uploaded data to file
+        match fs::File::create(&file_path) {
+            Ok(mut file) => {
+                if let Err(_) = file.write_all(body.as_bytes()) {
+                    return Self::generate_error_response(500, "Internal Server Error - Cannot write file");
+                }
+                
+                let response_body = format!("Upload successful! File saved as: {} (Size: {} bytes)", filename, body.len());
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )
+            }
+            Err(_) => Self::generate_error_response(500, "Internal Server Error - Cannot create file"),
+        }
     }
     
     /// Extract request body from HTTP request
