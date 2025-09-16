@@ -488,6 +488,16 @@ impl Server {
             return Self::handle_cgi_request(path, "GET", "");
         }
         
+        // Check if this is a directory listing request
+        if path == "/uploads" || path == "/uploads/" {
+            return Self::handle_directory_listing("/uploads");
+        }
+        
+        // Check if this is a file in uploads directory
+        if path.starts_with("/uploads/") {
+            return Self::generate_file_response_from_directory(path, "uploads");
+        }
+        
         // Default to index.html for root path
         let file_path = if path == "/" {
             "/index.html"
@@ -657,7 +667,7 @@ impl Server {
                             eprintln!("CGI script error - stderr: {}", stderr);
                             eprintln!("CGI script error - stdout: {}", stdout);
                             eprintln!("CGI script exit code: {:?}", output.status.code());
-                            Self::generate_error_response(500, &format!("CGI Script Failed: {}", stderr))
+                            Self::generate_error_response(500, "Internal Server Error")
                         }
                     }
                     Err(_) => Self::generate_error_response(500, "CGI Script Timeout"),
@@ -676,16 +686,36 @@ impl Server {
         String::new()
     }
     
-    /// Generate HTTP error response
+    /// Generate HTTP error response with custom error pages
     fn generate_error_response(status_code: u16, status_text: &str) -> String {
-        let body = format!("{} - {}", status_code, status_text);
-        format!(
-            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-            status_code,
-            status_text,
-            body.len(),
-            body
-        )
+        use std::fs;
+        
+        // Try to load custom error page
+        let error_file_path = format!("errors/{}.html", status_code);
+        
+        match fs::read_to_string(&error_file_path) {
+            Ok(html_content) => {
+                // Use custom HTML error page
+                format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
+                    status_code,
+                    status_text,
+                    html_content.len(),
+                    html_content
+                )
+            }
+            Err(_) => {
+                // Fallback to plain text if custom page not found
+                let body = format!("{} - {}", status_code, status_text);
+                format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                    status_code,
+                    status_text,
+                    body.len(),
+                    body
+                )
+            }
+        }
     }
     
     /// Generate a response based on the requested path
@@ -711,13 +741,34 @@ impl Server {
                 )
             }
             Err(_) => {
-                // File not found - return 404
-                let not_found_body = "404 - File Not Found";
+                // File not found - use custom 404 page
+                Self::generate_error_response(404, "Not Found")
+            }
+        }
+    }
+    
+    /// Generate a response based on the requested path from a specific directory
+    fn generate_file_response_from_directory(path: &str, directory: &str) -> String {
+        use std::fs;
+        
+        // Extract filename from path (e.g., "/uploads/file.txt" -> "file.txt")
+        let filename = path.split('/').last().unwrap_or("");
+        let file_path = format!("{}/{}", directory, filename);
+        
+        // Check if file exists and read it
+        match fs::read_to_string(&file_path) {
+            Ok(content) => {
+                let content_type = Self::get_content_type(&file_path);
                 format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-                    not_found_body.len(),
-                    not_found_body
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {}\r\nConnection: close\r\n\r\n{}",
+                    content.len(),
+                    content_type,
+                    content
                 )
+            }
+            Err(_) => {
+                // File not found - use custom 404 page
+                Self::generate_error_response(404, "Not Found")
             }
         }
     }
@@ -738,6 +789,40 @@ impl Server {
             Some("txt") => "text/plain",
             _ => "text/plain",
         }
+    }
+    
+    /// Handle directory listing request
+    fn handle_directory_listing(path: &str) -> String {
+        use std::fs;
+        
+        // Check if directory exists
+        let dir_path = format!(".{}", path);
+        if !fs::metadata(&dir_path).is_ok() {
+            return Self::generate_error_response(404, "Not Found");
+        }
+        
+        // Read directory contents
+        let mut dir_contents = String::new();
+        if let Ok(entries) = fs::read_dir(&dir_path) {
+            for entry in entries {
+                if let Ok(entry) = entry {
+                    let filename = entry.file_name().to_string_lossy().to_string();
+                    dir_contents.push_str(&format!("<li><a href=\"{}/{}\">{}</a></li>", path, filename, filename));
+                }
+            }
+        }
+        
+        // Generate HTML directory listing
+        let html = format!(
+            "<html><head><title>Directory Listing</title></head><body><h1>Directory Listing: {}</h1><ul>{}</ul><p><a href=\"/\">Back to Home</a></p></body></html>",
+            path, dir_contents
+        );
+        
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        )
     }
 }
 
