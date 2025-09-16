@@ -1,4 +1,5 @@
-use localhost::{Config, Server};
+use localhost::config::Config;
+use localhost::Server;
 
 fn main() {
     println!("🚀 Starting Localhost HTTP Server");

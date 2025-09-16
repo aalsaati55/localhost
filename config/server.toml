@@ -39,11 +39,29 @@ redirect = "/"
 [[servers]]
 host = "127.0.0.1"
 port = 8081
-server_name = "test.local"
+server_name = "localhost"
 client_max_body_size = 2097152  # 2MB
 
 [[servers.routes]]
 path = "/"
-methods = ["GET"]
+methods = ["GET", "POST"]
 root = "www"
 index = "index.html"
+directory_listing = true
+
+[[servers.routes]]
+path = "/upload"
+methods = ["POST"]
+upload_path = "uploads"
+
+[[servers.routes]]
+path = "/uploads"
+methods = ["GET", "DELETE"]
+upload_path = "uploads"
+
+[[servers.routes]]
+path = "/cgi-bin"
+methods = ["GET", "POST"]
+root = "cgi-bin"
+cgi_extension = "py"
+cgi_path = "/usr/bin/python3"

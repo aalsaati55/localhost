@@ -111,9 +111,28 @@ impl ServerConfig {
     /// Find route configuration for a given path
     pub fn find_route(&self, path: &str) -> Option<&RouteConfig> {
         // Find the most specific route that matches
-        // For now, we'll do exact matching, but we can improve this later
-        self.routes.iter()
-            .find(|route| path.starts_with(&route.path))
+        let mut matching_routes: Vec<_> = self.routes.iter()
+            .filter(|route| {
+                if route.path == "/" {
+                    // Root path only matches exact "/" or as absolute fallback
+                    path == "/"
+                } else {
+                    // For other paths, check if request path starts with route path
+                    path.starts_with(&route.path) && 
+                    (path.len() == route.path.len() || path.chars().nth(route.path.len()) == Some('/'))
+                }
+            })
+            .collect();
+        
+        // Sort by path length (longest first) to get most specific match
+        matching_routes.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        
+        // If no specific route found, try root as fallback
+        if matching_routes.is_empty() {
+            return self.routes.iter().find(|route| route.path == "/");
+        }
+        
+        matching_routes.first().copied()
     }
     
     /// Get error page path for a status code

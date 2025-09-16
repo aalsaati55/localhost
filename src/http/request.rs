@@ -17,17 +17,23 @@ pub enum HttpMethod {
     Patch,
 }
 
+impl HttpMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Delete => "DELETE",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Head => "HEAD",
+            HttpMethod::Options => "OPTIONS",
+            HttpMethod::Patch => "PATCH",
+        }
+    }
+}
+
 impl fmt::Display for HttpMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HttpMethod::Get => write!(f, "GET"),
-            HttpMethod::Post => write!(f, "POST"),
-            HttpMethod::Delete => write!(f, "DELETE"),
-            HttpMethod::Put => write!(f, "PUT"),
-            HttpMethod::Head => write!(f, "HEAD"),
-            HttpMethod::Options => write!(f, "OPTIONS"),
-            HttpMethod::Patch => write!(f, "PATCH"),
-        }
+        write!(f, "{}", self.as_str())
     }
 }
 
@@ -130,10 +136,17 @@ impl HttpRequest {
             Headers::new()
         };
 
-        // Parse body (if present)
+        // Parse body based on transfer encoding
         let body = if header_end + 1 < lines.len() {
-            let body_str = lines[header_end + 1..].join("\n");
-            body_str.into_bytes()
+            let body_data = &data[request_str.find("\r\n\r\n").or_else(|| request_str.find("\n\n"))
+                .map(|pos| pos + if request_str.contains("\r\n\r\n") { 4 } else { 2 })
+                .unwrap_or(data.len())..];
+            
+            if headers.is_chunked() {
+                parse_chunked_body(body_data)?
+            } else {
+                body_data.to_vec()
+            }
         } else {
             Vec::new()
         };
@@ -221,6 +234,29 @@ impl HttpRequest {
             .map(|ct| ct.starts_with("multipart/form-data"))
             .unwrap_or(false)
     }
+    
+    /// Get cookies from request headers
+    pub fn get_cookies(&self) -> HashMap<String, String> {
+        let mut cookies = HashMap::new();
+        
+        if let Some(cookie_header) = self.headers.get("cookie") {
+            for cookie_pair in cookie_header.split(';') {
+                let cookie_pair = cookie_pair.trim();
+                if let Some(eq_pos) = cookie_pair.find('=') {
+                    let name = cookie_pair[..eq_pos].trim().to_string();
+                    let value = cookie_pair[eq_pos + 1..].trim().to_string();
+                    cookies.insert(name, value);
+                }
+            }
+        }
+        
+        cookies
+    }
+    
+    /// Get a specific cookie value
+    pub fn get_cookie(&self, name: &str) -> Option<String> {
+        self.get_cookies().get(name).cloned()
+    }
 }
 
 /// Parse the HTTP request line (first line)
@@ -285,6 +321,68 @@ fn parse_query_string(query: &str) -> Result<HashMap<String, String>> {
     }
 
     Ok(params)
+}
+
+/// Parse chunked request body according to HTTP/1.1 specification
+fn parse_chunked_body(data: &[u8]) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut pos = 0;
+    
+    while pos < data.len() {
+        // Find the end of the chunk size line
+        let line_end = find_line_end(&data[pos..])
+            .ok_or_else(|| ServerError::BadRequest("Invalid chunked encoding".to_string()))?;
+        
+        // Parse chunk size (hexadecimal)
+        let size_str = std::str::from_utf8(&data[pos..pos + line_end])
+            .map_err(|_| ServerError::BadRequest("Invalid chunk size encoding".to_string()))?;
+        
+        // Handle chunk extensions (ignore them for now)
+        let size_str = size_str.split(';').next().unwrap_or(size_str).trim();
+        
+        let chunk_size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| ServerError::BadRequest("Invalid chunk size".to_string()))?;
+        
+        // Move past the chunk size line
+        pos += line_end + if data.get(pos + line_end) == Some(&b'\r') { 2 } else { 1 };
+        
+        // If chunk size is 0, we've reached the end
+        if chunk_size == 0 {
+            break;
+        }
+        
+        // Check if we have enough data for the chunk
+        if pos + chunk_size > data.len() {
+            return Err(ServerError::BadRequest("Incomplete chunk data".to_string()));
+        }
+        
+        // Copy chunk data
+        body.extend_from_slice(&data[pos..pos + chunk_size]);
+        pos += chunk_size;
+        
+        // Skip the trailing CRLF after chunk data
+        if pos < data.len() && data[pos] == b'\r' {
+            pos += 1;
+        }
+        if pos < data.len() && data[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+    
+    Ok(body)
+}
+
+/// Find the end of a line (either \n or \r\n)
+fn find_line_end(data: &[u8]) -> Option<usize> {
+    for (i, &byte) in data.iter().enumerate() {
+        if byte == b'\n' {
+            return Some(i);
+        }
+        if byte == b'\r' && data.get(i + 1) == Some(&b'\n') {
+            return Some(i);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -356,5 +454,15 @@ mod tests {
         let request = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n";
         let parsed = HttpRequest::parse_from_string(request).unwrap();
         assert!(!parsed.is_keep_alive());
+    }
+
+    #[test]
+    fn test_chunked_encoding() {
+        let request = "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
+        let parsed = HttpRequest::parse_from_string(request).unwrap();
+        
+        assert_eq!(parsed.method, HttpMethod::Post);
+        assert_eq!(String::from_utf8_lossy(&parsed.body), "helloworld");
+        assert!(parsed.headers.is_chunked());
     }
 }

@@ -47,20 +47,26 @@ pub mod tests {
     pub mod stress;
 }
 
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-
-// Cross-platform socket handle function
 use std::time::Duration;
 use std::collections::HashMap;
-use crate::net::RawHandle;
-pub use crate::config::{Config, ServerConfig};
-use crate::errors::{ServerError, Result};
+use std::net::{TcpListener, TcpStream, SocketAddr};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+
+use crate::config::{Config, ServerConfig, RouteConfig};
 use crate::conn::{Connection, ConnectionManager};
-use crate::epoll::{EventManager, IOEvents, IOEvent};
-use crate::net::NetworkManager;
-use crate::session::SessionManager;
+use crate::epoll::{EventManager, IOEvent, IOEvents};
+use crate::errors::{Result, ServerError};
 use crate::http::{HttpRequest, HttpResponse, StatusCode};
+use crate::net::{NetworkManager, RawHandle};
+use crate::session::SessionManager;
 
 /// Main HTTP server
 pub struct Server {
@@ -252,21 +258,54 @@ impl Server {
                     println!("📥 Received {} bytes from client", n);
                     
                     let request_str = String::from_utf8_lossy(&buffer[..n]);
-                    let (method, path) = Self::parse_request_line(&request_str);
                     
-                    // Drop the connection borrow before calling handle_request
-                    drop(conn);
-                    let response = self.handle_request(&method, &path, &request_str);
-                    
-                    // Get connection again for writing response
-                    if let Some(conn) = self.connections.get_connection_mut(handle) {
-                        match NetworkManager::write_to_stream(&mut conn.stream, response.as_bytes())? {
-                            Some(bytes_written) => {
-                                println!("📤 Sent {} bytes response to client", bytes_written);
-                                conn.state = crate::conn::ConnectionState::Closing;
+                    // Parse the HTTP request
+                    match HttpRequest::parse(request_str.as_bytes()) {
+                        Ok(request) => {
+                            // Drop the connection borrow before processing request
+                            let conn_addr = conn.addr;
+                            drop(conn);
+                            
+                            match self.process_request_standalone(request, handle) {
+                                Ok(http_response) => {
+                                    let response_bytes = http_response.to_bytes();
+                                    
+                                    // Get connection again for writing response
+                                    if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                        match NetworkManager::write_to_stream(&mut conn.stream, &response_bytes)? {
+                                            Some(bytes_written) => {
+                                                println!("📤 Sent {} bytes response to {}", bytes_written, conn_addr);
+                                                conn.state = crate::conn::ConnectionState::Closing;
+                                            }
+                                            None => {
+                                                println!("⚠️ Could not write response to {}", conn_addr);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    println!("❌ Error processing request from {}: {}", conn_addr, e);
+                                    // Send error response
+                                    let error_response = HttpResponse::text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error".to_string());
+                                    let response_bytes = error_response.to_bytes();
+                                    
+                                    if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                        let _ = NetworkManager::write_to_stream(&mut conn.stream, &response_bytes);
+                                        conn.state = crate::conn::ConnectionState::Closing;
+                                    }
+                                }
                             }
-                            None => {
-                                println!("⚠️ Could not write response");
+                        }
+                        Err(e) => {
+                            println!("❌ Failed to parse HTTP request from {}: {}", conn.addr, e);
+                            // Send bad request response
+                            let error_response = HttpResponse::text(StatusCode::BAD_REQUEST, "Bad Request".to_string());
+                            let response_bytes = error_response.to_bytes();
+                            
+                            drop(conn);
+                            if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                let _ = NetworkManager::write_to_stream(&mut conn.stream, &response_bytes);
+                                conn.state = crate::conn::ConnectionState::Closing;
                             }
                         }
                     }
@@ -351,7 +390,7 @@ impl Server {
     }
     
     /// Process an HTTP request without borrowing connection
-    fn process_request_standalone(&self, request: HttpRequest, handle: RawHandle) -> Result<HttpResponse> {
+    fn process_request_standalone(&mut self, request: HttpRequest, handle: RawHandle) -> Result<HttpResponse> {
         // Get connection info for logging
         let addr = if let Some(conn) = self.connections.get_connection(handle) {
             conn.addr
@@ -361,21 +400,164 @@ impl Server {
         
         println!("Processing {} {} from {}", request.method, request.path, addr);
         
-        // For now, return a simple response
-        // TODO: Implement proper routing and handlers
-        let response = match request.path.as_str() {
-            "/" => HttpResponse::html(
-                StatusCode::OK,
-                "<html><body><h1>Welcome to Localhost Server!</h1><p>Your Rust HTTP server is working!</p></body></html>".to_string()
-            ),
-            "/hello" => HttpResponse::text(StatusCode::OK, "Hello, World!".to_string()),
-            _ => HttpResponse::html(
-                StatusCode::NOT_FOUND,
-                "<html><body><h1>404 Not Found</h1><p>The requested page was not found.</p></body></html>".to_string()
-            ),
+        // Find the appropriate server config based on host header and port
+        let default_host = "localhost".to_string();
+        let host = request.host().unwrap_or(&default_host);
+        println!("Request host: {}", host);
+        
+        // Try to determine which server config to use based on request path
+        let server_config = if request.path.starts_with("/uploads") {
+            // Use port 8081 config which has the uploads route
+            self.config.servers.iter().find(|s| s.port == 8081)
+                .unwrap_or(&self.config.servers[0])
+        } else {
+            // Use first available config as default
+            &self.config.servers[0]
         };
         
-        Ok(response)
+        // Check client body size limit
+        if request.body.len() > server_config.client_max_body_size {
+            return Ok(self.create_error_response(StatusCode::REQUEST_ENTITY_TOO_LARGE, server_config)?);
+        }
+        
+        // Find matching route
+        println!("Looking for route for path: {}", request.path);
+        println!("Available routes: {:?}", server_config.routes.iter().map(|r| (&r.path, &r.methods)).collect::<Vec<_>>());
+        if let Some(route) = server_config.find_route(&request.path) {
+            println!("Found route: {} with methods: {:?}", route.path, route.methods);
+            // Check if this is a redirect route
+            if route.is_redirect() {
+                if let Some(redirect_url) = &route.redirect {
+                    let mut response = HttpResponse::redirect(redirect_url.clone());
+                    
+                    // Add session cookie if needed
+                    if let Some(session_id) = request.get_cookie("session_id") {
+                        if self.session_manager.get_session(&session_id).is_some() {
+                            response = response.cookie_with_options(
+                                "session_id", 
+                                &session_id, 
+                                Some(3600), // 1 hour
+                                Some("/"),
+                                None,
+                                false,
+                                true
+                            );
+                        }
+                    }
+                    
+                    return Ok(response);
+                }
+            }
+            
+            // Check if method is allowed
+            if !route.is_method_allowed(request.method.as_str()) {
+                return Ok(self.create_error_response(StatusCode::METHOD_NOT_ALLOWED, server_config)?);
+            }
+            
+            // Handle different route types and add session management
+            let mut response = if request.path.starts_with("/cgi-bin/") {
+                crate::handlers::cgi::handle_cgi_request(&request, route)?
+            } else if request.path == "/upload" && request.method == crate::http::request::HttpMethod::Post {
+                self.handle_upload_request(&request, route)?
+            } else if request.path.starts_with("/uploads") {
+                self.handle_uploads_request(&request, route)?
+            } else {
+                self.handle_static_request(&request, route, server_config)?
+            };
+            
+            // Handle session management for all responses
+            let session_id = if let Some(existing_id) = request.get_cookie("session_id") {
+                // Check if session exists and is valid
+                if self.session_manager.get_session(&existing_id).is_some() {
+                    existing_id
+                } else {
+                    // Create new session if existing one is invalid
+                    self.session_manager.create_session()
+                }
+            } else {
+                // Create new session
+                self.session_manager.create_session()
+            };
+            
+            // Set session cookie
+            response = response.cookie_with_options(
+                "session_id", 
+                &session_id, 
+                Some(3600), // 1 hour
+                Some("/"),
+                None,
+                false,
+                true
+            );
+            
+            return Ok(response);
+        }
+        
+        // No route found - return 404
+        Ok(self.create_error_response(StatusCode::NOT_FOUND, server_config)?)
+    }
+    
+    /// Create error response with custom error page
+    fn get_port_for_handle(&self, handle: RawHandle) -> Result<u16> {
+        // Check if this handle is a listener by comparing with stored handles
+        for (port, (listener, _)) in &self.listeners {
+            // Get the raw handle from the TcpListener
+            #[cfg(windows)]
+            let listener_handle = listener.as_raw_socket() as RawHandle;
+            #[cfg(unix)]
+            let listener_handle = listener.as_raw_fd() as RawHandle;
+            
+            if listener_handle == handle {
+                return Ok((*port) as u16);
+            }
+        }
+        
+        // For connection handles, we need to determine which port they came from
+        // Since we can't easily track this, let's use the connection's local address
+        if let Some(connection) = self.connections.get_connection(handle) {
+            // Parse the port from the connection address
+            // This is a workaround - in production we'd track listener->connection mapping
+            let addr_str = connection.addr.to_string();
+            if addr_str.contains(":8081") {
+                return Ok(8081);
+            } else if addr_str.contains(":8082") {
+                return Ok(8082);
+            }
+        }
+        
+        // Default fallback
+        Ok(8081)
+    }
+
+    fn create_error_response(&self, status: StatusCode, server_config: &ServerConfig) -> Result<HttpResponse> {
+        let error_page_content = server_config.get_error_page(status.code)
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        
+        Ok(HttpResponse::error(status, error_page_content))
+    }
+    
+    /// Handle CGI request
+    fn handle_cgi_request(&self, request: &HttpRequest, route: &RouteConfig) -> Result<HttpResponse> {
+        // Use existing CGI handler
+        crate::handlers::cgi::handle_cgi_request(request, route)
+    }
+    
+    /// Handle file upload request
+    fn handle_upload_request(&self, request: &HttpRequest, route: &RouteConfig) -> Result<HttpResponse> {
+        // Use existing upload handler
+        crate::handlers::static_::handle_upload_request(request, route)
+    }
+    
+    /// Handle uploads directory request
+    fn handle_uploads_request(&self, request: &HttpRequest, route: &RouteConfig) -> Result<HttpResponse> {
+        // Use existing uploads handler
+        crate::handlers::static_::handle_uploads_request(request, route)
+    }
+    
+    /// Handle static file request
+    fn handle_static_request(&self, request: &HttpRequest, route: &RouteConfig, server_config: &ServerConfig) -> Result<HttpResponse> {
+        // Use existing static file handler
+        crate::handlers::static_::handle_static_request(request, route, server_config)
     }
     
     /// Clean up timed out and closed connections
@@ -440,208 +622,9 @@ impl Server {
     
     /// Handle HTTP request based on method and path
     fn handle_request(&mut self, method: &str, path: &str, request_str: &str) -> String {
-        match method {
-            "GET" => Self::handle_get_request(path),
-            "POST" => Self::handle_post_request(path, request_str),
-            "DELETE" => Self::handle_delete_request(path),
-            _ => Self::generate_error_response(405, "Method Not Allowed"),
-        }
-    }
-    
-    /// Handle GET requests
-    fn handle_get_request(path: &str) -> String {
-        // Check if this is a CGI request
-        if path.starts_with("/cgi-bin/") {
-            return Self::handle_cgi_request(path, "GET", "");
-        }
-        
-        // Check if this is a directory listing request
-        if path == "/uploads" || path == "/uploads/" {
-            return Self::handle_directory_listing("/uploads");
-        }
-        
-        // Check if this is a file in uploads directory
-        if path.starts_with("/uploads/") {
-            return Self::generate_file_response_from_directory(path, "uploads");
-        }
-        
-        // Default to index.html for root path
-        let file_path = if path == "/" {
-            "/index.html"
-        } else {
-            path
-        };
-        Self::generate_file_response(file_path)
-    }
-    
-    /// Handle POST requests
-    fn handle_post_request(path: &str, request_str: &str) -> String {
-        // Check if this is a CGI request
-        if path.starts_with("/cgi-bin/") {
-            let body = Self::extract_request_body(request_str);
-            return Self::handle_cgi_request(path, "POST", &body);
-        }
-        
-        match path {
-            "/upload" => Self::handle_upload_request(request_str),
-            _ => Self::generate_error_response(404, "Not Found"),
-        }
-    }
-    
-    /// Handle DELETE requests
-    fn handle_delete_request(path: &str) -> String {
-        use std::fs;
-        
-        // Only allow deletion from uploads directory for security
-        if !path.starts_with("/uploads/") {
-            return Self::generate_error_response(403, "Forbidden");
-        }
-        
-        // Remove leading slash and construct file path
-        let file_path = format!(".{}", path);
-        
-        match fs::remove_file(&file_path) {
-            Ok(_) => {
-                let response_body = format!("File {} deleted successfully", path);
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                )
-            }
-            Err(_) => Self::generate_error_response(404, "File Not Found"),
-        }
-    }
-    
-    /// Handle file upload requests
-    fn handle_upload_request(request_str: &str) -> String {
-        use std::fs;
-        use std::io::Write;
-        
-        // Extract request body
-        let body = Self::extract_request_body(request_str);
-        
-        if body.is_empty() {
-            return Self::generate_error_response(400, "Bad Request - No data provided");
-        }
-        
-        // Generate unique filename with timestamp
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let filename = format!("upload_{}.txt", timestamp);
-        let file_path = format!("uploads/{}", filename);
-        
-        // Ensure uploads directory exists
-        if let Err(_) = fs::create_dir_all("uploads") {
-            return Self::generate_error_response(500, "Internal Server Error - Cannot create uploads directory");
-        }
-        
-        // Save the uploaded data to file
-        match fs::File::create(&file_path) {
-            Ok(mut file) => {
-                if let Err(_) = file.write_all(body.as_bytes()) {
-                    return Self::generate_error_response(500, "Internal Server Error - Cannot write file");
-                }
-                
-                let response_body = format!("Upload successful! File saved as: {} (Size: {} bytes)", filename, body.len());
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                )
-            }
-            Err(_) => Self::generate_error_response(500, "Internal Server Error - Cannot create file"),
-        }
-    }
-    
-    /// Handle CGI script execution
-    fn handle_cgi_request(path: &str, method: &str, body: &str) -> String {
-        use std::process::{Command, Stdio};
-        use std::io::Write;
-        
-        // Extract script name from path (e.g., "/cgi-bin/test.py" -> "test.py")
-        let script_name = path.strip_prefix("/cgi-bin/").unwrap_or("");
-        if script_name.is_empty() {
-            return Self::generate_error_response(404, "Not Found");
-        }
-        
-        // Check if script exists
-        let script_path = format!("cgi-bin/{}", script_name);
-        if !std::path::Path::new(&script_path).exists() {
-            return Self::generate_error_response(404, "CGI Script Not Found");
-        }
-        
-        // Determine interpreter based on file extension
-        let interpreter = if script_name.ends_with(".py") {
-            "python"
-        } else if script_name.ends_with(".pl") {
-            "perl"
-        } else if script_name.ends_with(".sh") {
-            "bash"
-        } else {
-            return Self::generate_error_response(500, "Unsupported CGI Script Type");
-        };
-        
-        // Set up CGI environment variables
-        let mut cmd = Command::new(interpreter);
-        cmd.arg(&script_path)
-            .env("REQUEST_METHOD", method)
-            .env("CONTENT_LENGTH", body.len().to_string())
-            .env("CONTENT_TYPE", "application/x-www-form-urlencoded")
-            .env("SCRIPT_NAME", path)
-            .env("PATH_INFO", "")
-            .env("QUERY_STRING", "")
-            .env("SERVER_NAME", "localhost")
-            .env("SERVER_PORT", "8082")
-            .env("SERVER_PROTOCOL", "HTTP/1.1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        
-        // Execute the CGI script
-        match cmd.spawn() {
-            Ok(mut child) => {
-                // Send POST data to script's stdin if present
-                if !body.is_empty() {
-                    if let Some(stdin) = child.stdin.as_mut() {
-                        let _ = stdin.write_all(body.as_bytes());
-                    }
-                }
-                
-                // Wait for script to complete and get output
-                match child.wait_with_output() {
-                    Ok(output) => {
-                        if output.status.success() {
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            
-                            // Check if output contains HTTP headers
-                            if stdout.contains("Content-Type:") {
-                                // CGI script provided headers - use as-is
-                                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{}", stdout)
-                            } else {
-                                // No headers - add default HTML headers
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
-                                    stdout.len(),
-                                    stdout
-                                )
-                            }
-                        } else {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            eprintln!("CGI script error - stderr: {}", stderr);
-                            eprintln!("CGI script error - stdout: {}", stdout);
-                            eprintln!("CGI script exit code: {:?}", output.status.code());
-                            Self::generate_error_response(500, "Internal Server Error")
-                        }
-                    }
-                    Err(_) => Self::generate_error_response(500, "CGI Script Timeout"),
-                }
-            }
-            Err(_) => Self::generate_error_response(500, "Cannot Execute CGI Script"),
-        }
+        // This is a legacy method that returns a String response
+        // For now, return a simple response
+        format!("HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\nNot Implemented")
     }
     
     /// Extract request body from HTTP request
@@ -709,7 +692,7 @@ impl Server {
             }
             Err(_) => {
                 // File not found - use custom 404 page
-                Self::generate_error_response(404, "Not Found")
+                format!("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nNot Found")
             }
         }
     }
@@ -735,7 +718,7 @@ impl Server {
             }
             Err(_) => {
                 // File not found - use custom 404 page
-                Self::generate_error_response(404, "Not Found")
+                format!("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nNot Found")
             }
         }
     }
@@ -765,7 +748,7 @@ impl Server {
         // Check if directory exists
         let dir_path = format!(".{}", path);
         if !fs::metadata(&dir_path).is_ok() {
-            return Self::generate_error_response(404, "Not Found");
+            return format!("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nNot Found");
         }
         
         // Read directory contents

@@ -58,15 +58,13 @@ impl HttpResponse {
     }
     
     /// Create a redirect response
-    pub fn redirect<T: AsRef<str>>(location: T, permanent: bool) -> Self {
-        let status = if permanent {
-            StatusCode::MOVED_PERMANENTLY
-        } else {
-            StatusCode::FOUND
-        };
-        
-        let mut response = Self::new(status);
+    pub fn redirect<T: AsRef<str>>(location: T) -> Self {
+        let mut response = Self::new(StatusCode::FOUND);
         response.headers.insert("location", location.as_ref());
+        response.set_body_html(&format!(
+            "<html><body><h1>302 Found</h1><p>The document has moved <a href=\"{}\">here</a>.</p></body></html>",
+            location.as_ref()
+        ));
         response
     }
     
@@ -175,6 +173,50 @@ impl HttpResponse {
         }
         self.headers.insert("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
         self.headers.insert("access-control-allow-headers", "Content-Type, Authorization");
+        self
+    }
+    
+    /// Set a cookie
+    pub fn cookie<N: AsRef<str>, V: AsRef<str>>(mut self, name: N, value: V) -> Self {
+        let cookie_value = format!("{}={}", name.as_ref(), value.as_ref());
+        self.headers.insert("set-cookie", cookie_value);
+        self
+    }
+    
+    /// Set a cookie with options
+    pub fn cookie_with_options<N: AsRef<str>, V: AsRef<str>>(
+        mut self, 
+        name: N, 
+        value: V, 
+        max_age: Option<u64>,
+        path: Option<&str>,
+        domain: Option<&str>,
+        secure: bool,
+        http_only: bool
+    ) -> Self {
+        let mut cookie_value = format!("{}={}", name.as_ref(), value.as_ref());
+        
+        if let Some(age) = max_age {
+            cookie_value.push_str(&format!("; Max-Age={}", age));
+        }
+        
+        if let Some(path) = path {
+            cookie_value.push_str(&format!("; Path={}", path));
+        }
+        
+        if let Some(domain) = domain {
+            cookie_value.push_str(&format!("; Domain={}", domain));
+        }
+        
+        if secure {
+            cookie_value.push_str("; Secure");
+        }
+        
+        if http_only {
+            cookie_value.push_str("; HttpOnly");
+        }
+        
+        self.headers.insert("set-cookie", cookie_value);
         self
     }
     
@@ -323,19 +365,11 @@ mod tests {
     
     #[test]
     fn test_redirect_response() {
-        let response = HttpResponse::redirect("/new-location", false);
+        let response = HttpResponse::redirect("/new-location");
         let response_str = response.to_string();
         
         assert!(response_str.contains("HTTP/1.1 302 Found"));
         assert!(response_str.contains("location: /new-location"));
-    }
-    
-    #[test]
-    fn test_permanent_redirect() {
-        let response = HttpResponse::redirect("/new-location", true);
-        let response_str = response.to_string();
-        
-        assert!(response_str.contains("HTTP/1.1 301 Moved Permanently"));
     }
     
     #[test]

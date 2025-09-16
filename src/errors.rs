@@ -8,8 +8,8 @@ pub type Result<T> = std::result::Result<T, ServerError>;
 /// All possible errors that can occur in our server
 #[derive(Debug)]
 pub enum ServerError {
-    /// I/O errors (file operations, network)
-    Io(io::Error),
+    /// I/O operation failed
+    Io(String),
     
     /// Configuration parsing errors
     Config(String),
@@ -80,7 +80,7 @@ impl std::error::Error for ServerError {}
 
 impl From<io::Error> for ServerError {
     fn from(err: io::Error) -> Self {
-        ServerError::Io(err)
+        ServerError::Io(err.to_string())
     }
 }
 
