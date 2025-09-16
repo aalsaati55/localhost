@@ -262,12 +262,12 @@ impl Server {
                 conn.add_read_data(&buffer[..n]);
                 println!("📥 Received {} bytes from client", n);
                 
-                // Parse the HTTP request to get the path
+                // Parse the HTTP request
                 let request_str = String::from_utf8_lossy(&buffer[..n]);
-                let path = Self::extract_request_path(&request_str);
+                let (method, path) = Self::parse_request_line(&request_str);
                 
-                // Generate response based on the requested path
-                let response = Self::generate_file_response(&path);
+                // Generate response based on method and path
+                let response = Self::handle_request(&method, &path, &request_str);
                 
                 // Write response directly to stream
                 match NetworkManager::write_to_stream(&mut conn.stream, response.as_bytes())? {
@@ -456,22 +456,82 @@ impl Server {
         }
     }
     
-    /// Extract the request path from the HTTP request string
-    fn extract_request_path(request_str: &str) -> String {
-        // Parse the first line: "GET /path HTTP/1.1"
+    /// Parse the HTTP request line to extract method and path
+    fn parse_request_line(request_str: &str) -> (String, String) {
+        // Parse the first line: "METHOD /path HTTP/1.1"
         let lines: Vec<&str> = request_str.lines().collect();
         if let Some(first_line) = lines.first() {
             let parts: Vec<&str> = first_line.split_whitespace().collect();
             if parts.len() >= 2 {
-                let path = parts[1];
-                // Default to index.html for root path
-                if path == "/" {
-                    return "/index.html".to_string();
-                }
-                return path.to_string();
+                let method = parts[0].to_string();
+                let path = parts[1].to_string();
+                return (method, path);
             }
         }
-        "/index.html".to_string()
+        ("GET".to_string(), "/".to_string())
+    }
+    
+    /// Handle HTTP request based on method and path
+    fn handle_request(method: &str, path: &str, request_str: &str) -> String {
+        match method {
+            "GET" => Self::handle_get_request(path),
+            "POST" => Self::handle_post_request(path, request_str),
+            _ => Self::generate_error_response(405, "Method Not Allowed"),
+        }
+    }
+    
+    /// Handle GET requests
+    fn handle_get_request(path: &str) -> String {
+        // Default to index.html for root path
+        let file_path = if path == "/" {
+            "/index.html"
+        } else {
+            path
+        };
+        Self::generate_file_response(file_path)
+    }
+    
+    /// Handle POST requests
+    fn handle_post_request(path: &str, request_str: &str) -> String {
+        match path {
+            "/upload" => Self::handle_upload_request(request_str),
+            _ => Self::generate_error_response(404, "Not Found"),
+        }
+    }
+    
+    /// Handle file upload requests
+    fn handle_upload_request(request_str: &str) -> String {
+        // Extract request body
+        let body = Self::extract_request_body(request_str);
+        
+        // For now, just return a success message
+        let response_body = format!("Upload received! Body length: {} bytes", body.len());
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        )
+    }
+    
+    /// Extract request body from HTTP request
+    fn extract_request_body(request_str: &str) -> String {
+        // Find the empty line that separates headers from body
+        if let Some(body_start) = request_str.find("\r\n\r\n") {
+            return request_str[body_start + 4..].to_string();
+        }
+        String::new()
+    }
+    
+    /// Generate HTTP error response
+    fn generate_error_response(status_code: u16, status_text: &str) -> String {
+        let body = format!("{} - {}", status_code, status_text);
+        format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+            status_code,
+            status_text,
+            body.len(),
+            body
+        )
     }
     
     /// Generate a response based on the requested path
