@@ -144,24 +144,28 @@ impl Server {
         let timeout = Duration::from_millis(100);
         
         println!("Event loop started, waiting for connections...");
-        
-        while self.running {
-            // Wait for events
-            let events = self.event_manager.wait_for_events(Some(timeout))?;
+        loop {
+            if !self.running {
+                break;
+            }
+            
+            // Wait for events with very short timeout for better responsiveness
+            let events = self.event_manager.wait_for_events(Some(Duration::from_millis(1)))?;
             
             if !events.is_empty() {
                 println!("Received {} events", events.len());
             }
             
-            // Process each event
+            // Process each event quickly
             for event in events {
                 if let Err(e) = self.handle_event(event) {
                     eprintln!("Error handling event: {}", e);
-                    // Continue processing other events
+                    // Don't let one error stop processing other events
+                    continue;
                 }
             }
             
-            // Clean up timed out connections
+            // Clean up timed out connections periodically
             self.cleanup_connections();
             
             // Process ready connections
@@ -536,6 +540,7 @@ impl Server {
         Ok(HttpResponse::error(status, error_page_content))
     }
     
+
     /// Handle CGI request
     fn handle_cgi_request(&self, request: &HttpRequest, route: &RouteConfig) -> Result<HttpResponse> {
         // Use existing CGI handler

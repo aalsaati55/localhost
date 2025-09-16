@@ -58,6 +58,7 @@ upload_path = "uploads"
 path = "/uploads"
 methods = ["GET", "DELETE"]
 upload_path = "uploads"
+directory_listing = true
 
 [[servers.routes]]
 path = "/cgi-bin"

@@ -32,11 +32,20 @@ pub fn handle_static_request(request: &HttpRequest, route: &RouteConfig, server_
     
     // Handle directory requests
     if file_path.is_dir() {
-        // Try to serve index file
-        if let Some(index) = &route.index {
-            let index_path = file_path.join(index);
+        // Try to serve index file if specified
+        if let Some(index_file) = &route.index {
+            let index_path = file_path.join(index_file);
             if index_path.exists() && index_path.is_file() {
                 return serve_file(&index_path);
+            }
+        }
+        
+        // Try common default files if no index specified
+        let default_files = ["index.html", "index.htm", "default.html"];
+        for default_file in &default_files {
+            let default_path = file_path.join(default_file);
+            if default_path.exists() && default_path.is_file() {
+                return serve_file(&default_path);
             }
         }
         
@@ -142,8 +151,14 @@ pub fn handle_uploads_request(request: &HttpRequest, route: &RouteConfig) -> Res
     let upload_path = route.upload_path.as_ref().unwrap_or(&default_upload_path);
     
     if request.path == "/uploads" || request.path == "/uploads/" {
-        // Show directory listing
-        serve_directory_listing(Path::new(upload_path), "/uploads")
+        // Check if directory listing is enabled for this route
+        if route.directory_listing.unwrap_or(false) {
+            // Show directory listing
+            serve_directory_listing(Path::new(upload_path), "/uploads")
+        } else {
+            // Directory listing disabled - return 403 Forbidden
+            Ok(HttpResponse::error(StatusCode::FORBIDDEN, None))
+        }
     } else {
         // Handle file download or deletion
         let file_path = request.path.strip_prefix("/uploads/")
