@@ -1,5 +1,5 @@
 [[servers]]
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8082
 server_name = "localhost"
 client_max_body_size = 1048576  # 1MB
@@ -37,7 +37,7 @@ redirect = "/"
 
 # Second server example
 [[servers]]
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 8081
 server_name = "localhost"
 client_max_body_size = 2097152  # 2MB
