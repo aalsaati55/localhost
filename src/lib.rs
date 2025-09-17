@@ -259,38 +259,115 @@ impl Server {
                 }
                 Some(n) => {
                     conn.add_read_data(&buffer[..n]);
-                    println!("📥 Received {} bytes from client", n);
+                    println!("📥 Received {} bytes from client (total: {} bytes)", n, conn.read_buffer.len());
                     
-                    let request_str = String::from_utf8_lossy(&buffer[..n]);
+                    // Try to parse headers first to get Content-Length
+                    let request_data = &conn.read_buffer;
+                    let request_str = String::from_utf8_lossy(request_data);
                     
-                    // Parse the HTTP request
-                    match HttpRequest::parse(request_str.as_bytes()) {
-                        Ok(request) => {
-                            // Drop the connection borrow before processing request
-                            let conn_addr = conn.addr;
-                            drop(conn);
+                    // Check if we have complete headers (look for \r\n\r\n or \n\n)
+                    let headers_end = request_str.find("\r\n\r\n").or_else(|| request_str.find("\n\n"));
+                    
+                    if let Some(headers_end_pos) = headers_end {
+                        // We have complete headers, parse them to get Content-Length
+                        let headers_section = &request_str[..headers_end_pos];
+                        let content_length = Self::extract_content_length(headers_section);
+                        
+                        println!("📏 Content-Length from headers: {:?}", content_length);
+                        
+                        // Check body size limit BEFORE reading the full body
+                        if let Some(length) = content_length {
+                            // Find the appropriate server config
+                            let server_config = self.config.servers[0].clone(); // Clone to avoid borrow issues
                             
-                            match self.process_request_standalone(request, handle) {
-                                Ok(http_response) => {
-                                    let response_bytes = http_response.to_bytes();
+                            if length > server_config.client_max_body_size {
+                                println!("🚫 Request body too large: {} bytes (limit: {} bytes)", length, server_config.client_max_body_size);
+                                
+                                // Get connection info before dropping the borrow
+                                let conn_addr = conn.addr;
+                                
+                                // Drop the connection borrow temporarily
+                                drop(conn);
+                                
+                                // Create 413 error response
+                                let error_response = self.create_error_response(StatusCode::REQUEST_ENTITY_TOO_LARGE, &server_config)?;
+                                let response_bytes = error_response.to_bytes();
+                                
+                                // Get connection again for writing
+                                if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                    match NetworkManager::write_to_stream(&mut conn.stream, &response_bytes)? {
+                                        Some(bytes_written) => {
+                                            println!("📤 Sent 413 error response ({} bytes) to {}", bytes_written, conn_addr);
+                                            conn.state = crate::conn::ConnectionState::Closing;
+                                        }
+                                        None => {
+                                            println!("⚠️ Could not write 413 response to {}", conn_addr);
+                                            conn.state = crate::conn::ConnectionState::Closing;
+                                        }
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                        
+                        // Calculate expected total request size
+                        let separator_len = if request_str.contains("\r\n\r\n") { 4 } else { 2 };
+                        let headers_len = headers_end_pos + separator_len;
+                        let expected_total = headers_len + content_length.unwrap_or(0);
+                        
+                        // Check if we have the complete request
+                        if request_data.len() >= expected_total {
+                            println!("✅ Complete request received ({} bytes)", request_data.len());
+                            
+                            // Parse the complete HTTP request
+                            match HttpRequest::parse(request_data) {
+                                Ok(request) => {
+                                    println!("📋 Parsed request: {} {} (body: {} bytes)", request.method, request.path, request.body.len());
                                     
-                                    // Get connection again for writing response
-                                    if let Some(conn) = self.connections.get_connection_mut(handle) {
-                                        match NetworkManager::write_to_stream(&mut conn.stream, &response_bytes)? {
-                                            Some(bytes_written) => {
-                                                println!("📤 Sent {} bytes response to {}", bytes_written, conn_addr);
-                                                conn.state = crate::conn::ConnectionState::Closing;
+                                    // Drop the connection borrow before processing request
+                                    let conn_addr = conn.addr;
+                                    drop(conn);
+                                    
+                                    match self.process_request_standalone(request, handle) {
+                                        Ok(http_response) => {
+                                            let response_bytes = http_response.to_bytes();
+                                            
+                                            // Get connection again for writing response
+                                            if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                                match NetworkManager::write_to_stream(&mut conn.stream, &response_bytes)? {
+                                                    Some(bytes_written) => {
+                                                        println!("📤 Sent {} bytes response to {}", bytes_written, conn_addr);
+                                                        conn.state = crate::conn::ConnectionState::Closing;
+                                                    }
+                                                    None => {
+                                                        println!("⚠️ Could not write response to {}", conn_addr);
+                                                    }
+                                                }
                                             }
-                                            None => {
-                                                println!("⚠️ Could not write response to {}", conn_addr);
+                                        }
+                                        Err(e) => {
+                                            println!("❌ Error processing request from {}: {}", conn_addr, e);
+                                            // Send error response
+                                            let error_response = HttpResponse::text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error".to_string());
+                                            let response_bytes = error_response.to_bytes();
+                                            
+                                            if let Some(conn) = self.connections.get_connection_mut(handle) {
+                                                let _ = NetworkManager::write_to_stream(&mut conn.stream, &response_bytes);
+                                                conn.state = crate::conn::ConnectionState::Closing;
                                             }
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    println!("❌ Error processing request from {}: {}", conn_addr, e);
-                                    // Send error response
-                                    let error_response = HttpResponse::text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error".to_string());
+                                    println!("❌ Failed to parse HTTP request from {}: {}", conn.addr, e);
+                                    
+                                    // Get connection info before dropping
+                                    let conn_addr = conn.addr;
+                                    drop(conn);
+                                    
+                                    // Send custom 400 error response
+                                    let server_config = self.config.servers[0].clone();
+                                    let error_response = self.create_error_response(StatusCode::BAD_REQUEST, &server_config)?;
                                     let response_bytes = error_response.to_bytes();
                                     
                                     if let Some(conn) = self.connections.get_connection_mut(handle) {
@@ -299,19 +376,13 @@ impl Server {
                                     }
                                 }
                             }
+                        } else {
+                            println!("⏳ Waiting for more data: have {} bytes, need {} bytes", request_data.len(), expected_total);
+                            // Continue reading - request is incomplete
                         }
-                        Err(e) => {
-                            println!("❌ Failed to parse HTTP request from {}: {}", conn.addr, e);
-                            // Send bad request response
-                            let error_response = HttpResponse::text(StatusCode::BAD_REQUEST, "Bad Request".to_string());
-                            let response_bytes = error_response.to_bytes();
-                            
-                            drop(conn);
-                            if let Some(conn) = self.connections.get_connection_mut(handle) {
-                                let _ = NetworkManager::write_to_stream(&mut conn.stream, &response_bytes);
-                                conn.state = crate::conn::ConnectionState::Closing;
-                            }
-                        }
+                    } else {
+                        println!("⏳ Waiting for complete headers...");
+                        // Continue reading - headers are incomplete
                     }
                 }
                 None => {}
@@ -592,6 +663,23 @@ impl Server {
                 }
             }
         }
+    }
+    
+    /// Extract Content-Length from headers section
+    fn extract_content_length(headers_section: &str) -> Option<usize> {
+        for line in headers_section.lines() {
+            if let Some(colon_pos) = line.find(':') {
+                let header_name = line[..colon_pos].trim().to_lowercase();
+                let header_value = line[colon_pos + 1..].trim();
+                
+                if header_name == "content-length" {
+                    if let Ok(length) = header_value.parse::<usize>() {
+                        return Some(length);
+                    }
+                }
+            }
+        }
+        None
     }
     
     /// Stop the server
