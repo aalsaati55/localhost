@@ -424,6 +424,52 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 - epoll system call documentation
 - CGI specification authors
 
+## ❓ Frequently Asked Questions (FAQ)
+
+**Q: How do I change the server port?**
+A: Edit `config/server.toml` and change the port number:
+```toml
+[[servers]]
+host = "127.0.0.1"
+port = 9000  # Change to your desired port
+```
+
+**Q: How do I add a new route?**
+A: Add a new route section in `config/server.toml`:
+```toml
+[[servers.routes]]
+path = "/api"
+methods = ["GET", "POST"]
+root = "api"
+```
+
+**Q: How do I run CGI scripts?**
+A: Place Python scripts in `cgi-bin/` directory and access them via `/cgi-bin/script.py`. Make sure scripts are executable:
+```bash
+chmod +x cgi-bin/script.py
+```
+
+**Q: How do I upload files?**
+A: Use a POST request to `/upload` with multipart form data:
+```bash
+curl -X POST -F "file=@myfile.txt" http://localhost:8081/upload
+```
+
+**Q: How do I customize error pages?**
+A: Place your HTML files in `errors/` directory and reference them in config:
+```toml
+[servers.error_pages]
+404 = "errors/my-404.html"
+```
+
+**Q: How do I enable/disable directory listing?**
+A: Set `directory_listing = true` or `false` in your route configuration:
+```toml
+[[servers.routes]]
+path = "/uploads"
+directory_listing = false  # Disable directory browsing
+```
+
 ## 📞 Support
 
 For issues and questions:
