@@ -37,17 +37,54 @@ pub struct RouteConfig {
 }
 
 impl Config {
-    /// Load configuration from a TOML file
+    /// Load configuration from a TOML file with partial failure handling
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let content = fs::read_to_string(path)
             .map_err(|e| ServerError::Config(format!("Failed to read config file: {}", e)))?;
         
-        let config: Config = toml::from_str(&content)?;
+        let raw_config: Config = toml::from_str(&content)?;
         
-        // Validate the configuration
-        config.validate()?;
+        // Validate and filter servers, keeping only valid ones
+        let (valid_servers, invalid_count) = Self::validate_and_filter_servers(raw_config.servers);
         
-        Ok(config)
+        if valid_servers.is_empty() {
+            return Err(ServerError::Config(
+                "No valid server configurations found. Server cannot start.".to_string()
+            ));
+        }
+        
+        if invalid_count > 0 {
+            println!("⚠️ Skipped {} invalid server configuration(s)", invalid_count);
+        }
+        
+        println!("✅ Loaded {} valid server configuration(s)", valid_servers.len());
+        
+        Ok(Config {
+            servers: valid_servers,
+        })
+    }
+
+    /// Validate and filter server configurations, keeping only valid ones
+    fn validate_and_filter_servers(servers: Vec<ServerConfig>) -> (Vec<ServerConfig>, usize) {
+        let mut valid_servers = Vec::new();
+        let mut invalid_count = 0;
+        
+        for (index, server) in servers.into_iter().enumerate() {
+            match server.validate_with_details() {
+                Ok(()) => {
+                    println!("✅ Server {} ({}:{}) - Valid", 
+                             index + 1, server.host, server.port);
+                    valid_servers.push(server);
+                }
+                Err(e) => {
+                    println!("❌ Server {} ({}:{}) - Invalid: {}", 
+                             index + 1, server.host, server.port, e);
+                    invalid_count += 1;
+                }
+            }
+        }
+        
+        (valid_servers, invalid_count)
     }
     
     /// Validate the configuration
@@ -103,6 +140,66 @@ impl ServerConfig {
         
         for route in &self.routes {
             route.validate()?;
+        }
+        
+        Ok(())
+    }
+    
+    /// Validate server configuration with detailed error reporting
+    fn validate_with_details(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        
+        // Basic validation
+        if self.host.is_empty() {
+            errors.push("Host cannot be empty".to_string());
+        }
+        
+        if self.port == 0 {
+            errors.push("Port cannot be 0".to_string());
+        }
+        
+        if self.server_name.is_empty() {
+            errors.push("Server name cannot be empty".to_string());
+        }
+        
+        if self.client_max_body_size == 0 {
+            errors.push("client_max_body_size cannot be 0".to_string());
+        }
+        
+        if self.routes.is_empty() {
+            errors.push("At least one route must be configured".to_string());
+        }
+        
+        // Validate error pages
+        for (key, path) in &self.error_pages {
+            if key.parse::<u16>().is_err() {
+                errors.push(format!("Invalid status code in error_pages: {}", key));
+            }
+            
+            // Check if error page file exists (optional validation)
+            if !std::path::Path::new(path).exists() {
+                println!("   ⚠️ Warning: Error page file not found: {}", path);
+            }
+        }
+        
+        // Validate routes with detailed reporting
+        for (i, route) in self.routes.iter().enumerate() {
+            if let Err(e) = route.validate_with_details() {
+                errors.push(format!("Route {}: {}", i + 1, e));
+            }
+        }
+        
+        // Check for CGI path validity
+        for route in &self.routes {
+            if let Some(ref cgi_path) = route.cgi_path {
+                if !std::path::Path::new(cgi_path).exists() {
+                    println!("   ⚠️ Warning: CGI interpreter not found: {}", cgi_path);
+                }
+            }
+        }
+        
+        if !errors.is_empty() {
+            return Err(ServerError::Config(errors.join("; ")));
         }
         
         Ok(())
@@ -165,6 +262,50 @@ impl RouteConfig {
             return Err(ServerError::Config(
                 "CGI extension specified without CGI path".to_string()
             ));
+        }
+        
+        Ok(())
+    }
+    
+    /// Validate route configuration with detailed error reporting
+    fn validate_with_details(&self) -> Result<()> {
+        let mut errors = Vec::new();
+        
+        if self.path.is_empty() {
+            errors.push("Path cannot be empty".to_string());
+        }
+        
+        // Validate HTTP methods
+        if let Some(ref methods) = self.methods {
+            for method in methods {
+                match method.as_str() {
+                    "GET" | "POST" | "DELETE" | "PUT" | "HEAD" | "OPTIONS" => {},
+                    _ => errors.push(format!("Invalid HTTP method: {}", method)),
+                }
+            }
+        }
+        
+        // Validate CGI configuration
+        if self.cgi_extension.is_some() && self.cgi_path.is_none() {
+            errors.push("CGI extension specified without CGI path".to_string());
+        }
+        
+        // Check if root directory exists (for static file routes)
+        if let Some(ref root) = self.root {
+            if !std::path::Path::new(root).exists() {
+                println!("   ⚠️ Warning: Root directory not found: {}", root);
+            }
+        }
+        
+        // Check if upload directory exists (for upload routes)
+        if let Some(ref upload_path) = self.upload_path {
+            if !std::path::Path::new(upload_path).exists() {
+                println!("   ⚠️ Warning: Upload directory not found: {}", upload_path);
+            }
+        }
+        
+        if !errors.is_empty() {
+            return Err(ServerError::Config(errors.join("; ")));
         }
         
         Ok(())

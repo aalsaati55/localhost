@@ -80,3 +80,17 @@ cgi_path = "/usr/bin/python3"
 path = "/redirect-test"
 redirect = "/"
 
+# Test server with invalid configuration (should be skipped)
+[[servers]]
+host = ""  # INVALID: empty host
+port = 8083
+server_name = "invalid.local"
+client_max_body_size = 0  # INVALID: zero size
+
+[[servers.routes]]
+path = ""  # INVALID: empty path
+methods = ["INVALID_METHOD"]  # INVALID: bad method
+
+
+
+
