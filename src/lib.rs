@@ -455,20 +455,17 @@ impl Server {
         
         println!("Processing {} {} from {}", request.method, request.path, addr);
         
-        // Find the appropriate server config based on host header and port
+        // Find the appropriate server config based on Host header and connection port
         let default_host = "localhost".to_string();
         let host = request.host().unwrap_or(&default_host);
         println!("Request host: {}", host);
         
-        // Try to determine which server config to use based on request path
-        let server_config = if request.path.starts_with("/uploads") {
-            // Use port 8081 config which has the uploads route
-            self.config.servers.iter().find(|s| s.port == 8081)
-                .unwrap_or(&self.config.servers[0])
-        } else {
-            // Use first available config as default
-            &self.config.servers[0]
-        };
+        // Determine which port this connection came from
+        let connection_port = self.get_connection_port(handle).unwrap_or(8081);
+        println!("Connection port: {}", connection_port);
+        
+        // Find server config by Host header first, then by port as fallback
+        let server_config = self.find_server_config_by_host_and_port(host, connection_port);
         
         // Check client body size limit
         if request.body.len() > server_config.client_max_body_size {
@@ -553,6 +550,67 @@ impl Server {
         Ok(self.create_error_response(StatusCode::NOT_FOUND, server_config)?)
     }
     
+    /// Get the port number for a connection handle
+    fn get_connection_port(&self, handle: RawHandle) -> Result<u16> {
+        // First check if this handle is a listener
+        for (listener_handle, (listener, server_config)) in &self.listeners {
+            if *listener_handle == handle {
+                return Ok(server_config.port);
+            }
+        }
+        
+        // For connection handles, we need to track which listener they came from
+        // Since we don't have direct mapping, we'll use a different approach:
+        // Check which listeners are active and match by process of elimination
+        
+        // Try to get the local address of the connection's socket
+        if let Some(connection) = self.connections.get_connection(handle) {
+            // Try to get the local address from the stream
+            if let Ok(local_addr) = connection.stream.local_addr() {
+                let local_port = local_addr.port();
+                println!("🔍 Connection local port: {}", local_port);
+                return Ok(local_port);
+            }
+        }
+        
+        // Fallback: return the first server's port
+        println!("⚠️ Could not determine connection port, using fallback");
+        Ok(self.config.servers.first().map(|s| s.port).unwrap_or(8081))
+    }
+    
+    /// Find server config by Host header and port (proper virtual hosting)
+    fn find_server_config_by_host_and_port(&self, host: &str, port: u16) -> &ServerConfig {
+        println!("Looking for server config: host='{}', port={}", host, port);
+        
+        // Step 1: Try to find exact match by host and port
+        for server_config in &self.config.servers {
+            if server_config.server_name == host && server_config.port == port {
+                println!("✅ Found exact match: {}:{}", host, port);
+                return server_config;
+            }
+        }
+        
+        // Step 2: Try to find match by host only (any port)
+        for server_config in &self.config.servers {
+            if server_config.server_name == host {
+                println!("✅ Found host match: {} (port {})", host, server_config.port);
+                return server_config;
+            }
+        }
+        
+        // Step 3: Try to find match by port only
+        for server_config in &self.config.servers {
+            if server_config.port == port {
+                println!("✅ Found port match: port {} (host {})", port, server_config.server_name);
+                return server_config;
+            }
+        }
+        
+        // Step 4: Fallback to first server config
+        println!("⚠️ No match found, using default server config");
+        &self.config.servers[0]
+    }
+
     /// Create error response with custom error page
     fn get_port_for_handle(&self, handle: RawHandle) -> Result<u16> {
         // Check if this handle is a listener by comparing with stored handles

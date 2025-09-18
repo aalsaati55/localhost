@@ -1,7 +1,7 @@
 [[servers]]
 host = "0.0.0.0"
 port = 8082
-server_name = "localhost"
+server_name = "example.com"
 client_max_body_size = 1048576  # 1MB
 
 [servers.error_pages]
@@ -20,11 +20,6 @@ index = "index.html"
 directory_listing = true
 
 [[servers.routes]]
-path = "/upload"
-methods = ["POST"]
-upload_path = "uploads"
-
-[[servers.routes]]
 path = "/cgi-bin"
 methods = ["GET", "POST"]
 root = "cgi-bin"
@@ -41,6 +36,14 @@ host = "0.0.0.0"
 port = 8081
 server_name = "localhost"
 client_max_body_size = 2097152  # 2MB
+
+[servers.error_pages]
+400 = "errors/400.html"
+403 = "errors/403.html"
+404 = "errors/404.html"
+405 = "errors/405.html"
+413 = "errors/413.html"
+500 = "errors/500.html"
 
 [[servers.routes]]
 path = "/"
@@ -66,3 +69,7 @@ methods = ["GET", "POST"]
 root = "cgi-bin"
 cgi_extension = "py"
 cgi_path = "/usr/bin/python3"
+
+[[servers.routes]]
+path = "/redirect-test"
+redirect = "/"
