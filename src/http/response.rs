@@ -237,10 +237,55 @@ impl HttpResponse {
         // Empty line separating headers from body
         response.extend_from_slice(b"\r\n");
         
-        // Body
-        response.extend_from_slice(&self.body);
+        // Body - handle chunked encoding
+        if self.is_chunked() {
+            self.encode_chunked_body(&mut response);
+        } else {
+            response.extend_from_slice(&self.body);
+        }
         
         response
+    }
+    
+    /// Check if response uses chunked encoding
+    pub fn is_chunked(&self) -> bool {
+        self.headers.get("transfer-encoding")
+            .map(|v| v.to_lowercase().contains("chunked"))
+            .unwrap_or(false)
+    }
+    
+    /// Encode body as chunked transfer encoding
+    fn encode_chunked_body(&self, response: &mut Vec<u8>) {
+        if self.body.is_empty() {
+            // Send final chunk for empty body
+            response.extend_from_slice(b"0\r\n\r\n");
+            return;
+        }
+        
+        // Split body into chunks (8KB chunks for efficiency)
+        const CHUNK_SIZE: usize = 8192;
+        let mut pos = 0;
+        
+        while pos < self.body.len() {
+            let end = std::cmp::min(pos + CHUNK_SIZE, self.body.len());
+            let chunk_data = &self.body[pos..end];
+            let chunk_size = chunk_data.len();
+            
+            // Write chunk size in hex
+            let chunk_header = format!("{:X}\r\n", chunk_size);
+            response.extend_from_slice(chunk_header.as_bytes());
+            
+            // Write chunk data
+            response.extend_from_slice(chunk_data);
+            
+            // Write chunk trailer
+            response.extend_from_slice(b"\r\n");
+            
+            pos = end;
+        }
+        
+        // Write final chunk (0-length chunk)
+        response.extend_from_slice(b"0\r\n\r\n");
     }
     
     /// Get response as string (for debugging)
@@ -404,6 +449,15 @@ mod tests {
         
         assert!(response_str.contains("transfer-encoding: chunked"));
         assert!(!response_str.contains("content-length:"));
+        
+        // Check that chunked encoding is properly formatted
+        let response_bytes = response.to_bytes();
+        let response_str = String::from_utf8_lossy(&response_bytes);
+        
+        // Should contain chunk size in hex (4 = "test".len())
+        assert!(response_str.contains("4\r\ntest\r\n"));
+        // Should end with final chunk
+        assert!(response_str.contains("0\r\n\r\n"));
     }
     
     #[test]
