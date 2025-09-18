@@ -283,6 +283,11 @@ impl ConnectionManager {
     pub fn connection_count(&self) -> usize {
         self.connections.len()
     }
+    
+    /// Get all connection handles
+    pub fn get_all_handles(&self) -> Vec<RawHandle> {
+        self.connections.keys().copied().collect()
+    }
 }
 
 #[cfg(test)]

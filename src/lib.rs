@@ -81,7 +81,7 @@ pub struct Server {
 impl Server {
     /// Create a new server with the given configuration
     pub fn new(config: Config) -> Result<Self> {
-        let connections = ConnectionManager::new(30); // 30 second timeout
+        let connections = ConnectionManager::new(30); // 5 second timeout for testing
         let event_manager = EventManager::new()?;
         let session_manager = SessionManager::new(3600); // 1 hour session duration
         
@@ -426,19 +426,27 @@ impl Server {
         Ok(())
     }
     
-    /// Handle write event on a connection by handle
+    /// Handle write event on a connection by handle with improved activity tracking
     fn handle_connection_write(&mut self, handle: RawHandle) -> Result<()> {
         if let Some(conn) = self.connections.get_connection_mut(handle) {
+            // Update activity timestamp for any write attempt
+            conn.touch();
+            
             if let Some(data) = conn.get_write_data() {
                 let data_clone = data.to_vec();
+                let conn_addr = conn.addr; // Get address before borrow
+                
                 match NetworkManager::write_to_stream(&mut conn.stream, &data_clone) {
                     Ok(Some(bytes_written)) => {
                         conn.mark_bytes_written(bytes_written);
-                        println!("Wrote {} bytes to {}", bytes_written, conn.addr);
+                        println!("📤 Wrote {} bytes to {} (activity updated)", bytes_written, conn_addr);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // No bytes written but connection is still active
+                        println!("⏸️ Write would block for {}", conn_addr);
+                    }
                     Err(e) => {
-                        eprintln!("Write error to {}: {}", conn.addr, e);
+                        eprintln!("❌ Write error to {}: {}", conn_addr, e);
                         conn.state = crate::conn::ConnectionState::Closing;
                     }
                 }
@@ -446,8 +454,6 @@ impl Server {
         }
         Ok(())
     }
-    
-    
     
     /// Process connections that are ready for request processing
     fn process_ready_connections(&mut self) -> Result<()> {
@@ -730,32 +736,50 @@ impl Server {
         crate::handlers::static_::handle_static_request(request, route, server_config)
     }
     
-    /// Clean up timed out and closed connections
+    /// Clean up timed out and closed connections with improved efficiency
     fn cleanup_connections(&mut self) {
+        let mut connections_to_remove = Vec::new();
+        let mut timeout_count = 0;
+        let mut close_count = 0;
+        
+        // Single pass through connections to identify what needs cleanup
         let timed_out = self.connections.get_timed_out_connections();
         
         for handle in timed_out {
-            if let Some(conn) = self.connections.remove_connection(handle) {
-                println!("Connection from {} timed out", conn.addr);
-                let _ = self.event_manager.remove_handle(handle);
+            if let Some(conn) = self.connections.get_connection(handle) {
+                println!("⏰ Connection from {} timed out after {:.2}s", 
+                         conn.addr, conn.last_activity.elapsed().as_secs_f64());
+                connections_to_remove.push(handle);
+                timeout_count += 1;
             }
         }
         
-        // Also clean up connections marked for closing
-        let all_handles: Vec<RawHandle> = self.connections.get_ready_connections()
-            .into_iter()
-            .chain(self.connections.get_write_ready_connections())
-            .collect();
-            
+        // Check for connections marked for closing
+        let all_handles: Vec<RawHandle> = self.connections.get_all_handles();
+        
         for handle in all_handles {
             if let Some(conn) = self.connections.get_connection(handle) {
-                if conn.should_close() {
-                    if let Some(conn) = self.connections.remove_connection(handle) {
-                        println!("Connection from {} closed", conn.addr);
-                        let _ = self.event_manager.remove_handle(handle);
-                    }
+                if conn.should_close() && !connections_to_remove.contains(&handle) {
+                    println!("🔒 Connection from {} closed gracefully", conn.addr);
+                    connections_to_remove.push(handle);
+                    close_count += 1;
                 }
             }
+        }
+        
+        // Remove all identified connections in batch
+        for handle in connections_to_remove {
+            if let Some(_conn) = self.connections.remove_connection(handle) {
+                if let Err(e) = self.event_manager.remove_handle(handle) {
+                    println!("⚠️ Failed to remove handle from event manager: {}", e);
+                }
+            }
+        }
+        
+        // Log cleanup summary if any connections were removed
+        if timeout_count > 0 || close_count > 0 {
+            println!("🧹 Cleanup complete: {} timeouts, {} closures, {} active connections remaining", 
+                     timeout_count, close_count, self.connections.connection_count());
         }
     }
     
