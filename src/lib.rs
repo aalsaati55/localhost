@@ -113,29 +113,84 @@ impl Server {
         self.event_loop()
     }
     
-    /// Setup TCP listeners for all configured servers
+    /// Setup TCP listeners for all configured servers with duplicate port handling
     fn setup_listeners(&mut self) -> Result<()> {
+        let mut bound_ports = std::collections::HashSet::new();
+        let mut successful_listeners = 0;
+        let mut skipped_duplicates = 0;
+        let mut failed_binds = 0;
+        
         for server_config in &self.config.servers {
             let addr = format!("{}:{}", server_config.host, server_config.port);
-            println!("🔌 Attempting to bind to {}", addr);
+            let port_key = (server_config.host.clone(), server_config.port);
             
-            let listener = NetworkManager::create_listener(&addr)?;
-            let local_addr = listener.local_addr()
-                .map_err(|e| ServerError::NetworkError(format!("Failed to get local address: {}", e)))?;
+            // Check for duplicate port
+            if bound_ports.contains(&port_key) {
+                println!("⚠️ Skipping duplicate server: {} ({}:{}) - port already bound", 
+                         server_config.server_name, server_config.host, server_config.port);
+                skipped_duplicates += 1;
+                continue;
+            }
             
-            println!("✅ Successfully bound to {}", local_addr);
+            println!("🔌 Attempting to bind to {} ({})", addr, server_config.server_name);
             
-            let handle = NetworkManager::get_listener_handle(&listener);
-            
-            // Add listener to event manager
-            self.event_manager.add_handle(handle, IOEvents::readable())?;
-            println!("📡 Added listener to event manager with handle: {:?}", handle);
-            
-            // Store listener with its config
-            self.listeners.insert(handle, (listener, server_config.clone()));
+            // Try to create listener with graceful error handling
+            match NetworkManager::create_listener(&addr) {
+                Ok(listener) => {
+                    match listener.local_addr() {
+                        Ok(local_addr) => {
+                            println!("✅ Successfully bound to {} ({})", local_addr, server_config.server_name);
+                            
+                            let handle = NetworkManager::get_listener_handle(&listener);
+                            
+                            // Add listener to event manager
+                            match self.event_manager.add_handle(handle, IOEvents::readable()) {
+                                Ok(_) => {
+                                    println!("📡 Added listener to event manager with handle: {:?}", handle);
+                                    
+                                    // Store listener with its config
+                                    self.listeners.insert(handle, (listener, server_config.clone()));
+                                    bound_ports.insert(port_key);
+                                    successful_listeners += 1;
+                                }
+                                Err(e) => {
+                                    println!("❌ Failed to add listener to event manager: {}", e);
+                                    failed_binds += 1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("❌ Failed to get local address for {}: {}", addr, e);
+                            failed_binds += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("❌ Failed to bind to {} ({}): {}", addr, server_config.server_name, e);
+                    println!("   This could be due to: port already in use, permission denied, or invalid address");
+                    failed_binds += 1;
+                }
+            }
         }
         
-        println!("🎯 All {} listeners configured successfully", self.listeners.len());
+        // Summary report
+        println!("🎯 Listener setup complete:");
+        println!("   ✅ Successful: {} listeners", successful_listeners);
+        if skipped_duplicates > 0 {
+            println!("   ⚠️ Skipped duplicates: {}", skipped_duplicates);
+        }
+        if failed_binds > 0 {
+            println!("   ❌ Failed binds: {}", failed_binds);
+        }
+        
+        // Check if we have at least one working listener
+        if successful_listeners == 0 {
+            return Err(ServerError::NetworkError(
+                "No listeners could be created. Server cannot start.".to_string()
+            ));
+        }
+        
+        println!("🚀 Server ready with {} active listener(s)", self.listeners.len());
         Ok(())
     }
     

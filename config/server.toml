@@ -47,6 +47,12 @@ client_max_body_size = 2097152  # 2MB
 
 [[servers.routes]]
 path = "/"
+methods = ["GET"]
+root = "www"
+index = "index.html"
+
+[[servers.routes]]
+path = "/"
 methods = ["GET", "POST"]
 root = "www"
 index = "index.html"
@@ -73,3 +79,4 @@ cgi_path = "/usr/bin/python3"
 [[servers.routes]]
 path = "/redirect-test"
 redirect = "/"
+
