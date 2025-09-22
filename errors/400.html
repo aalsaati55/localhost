@@ -3,95 +3,48 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>400 - Bad Request</title>
+    <title>400 • Bad Request</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💻</text></svg>">
     <style>
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            margin: 0;
-            padding: 0;
-            background: linear-gradient(135deg, #ff7b7b 0%, #ff416c 100%);
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        .error-container {
-            background: white;
-            padding: 40px;
-            border-radius: 15px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
-            text-align: center;
-            max-width: 500px;
-            width: 90%;
-        }
-        .error-code {
-            font-size: 4em;
-            font-weight: bold;
-            color: #e74c3c;
-            margin: 0;
-            text-shadow: 2px 2px 4px rgba(0,0,0,0.1);
-        }
-        .error-title {
-            font-size: 1.8em;
-            color: #2c3e50;
-            margin: 20px 0;
-            font-weight: 300;
-        }
-        .error-message {
-            color: #7f8c8d;
-            font-size: 1.1em;
-            line-height: 1.6;
-            margin: 20px 0;
-        }
-        .error-details {
-            background: #f8f9fa;
-            padding: 15px;
-            border-radius: 8px;
-            margin: 20px 0;
-            border-left: 4px solid #e74c3c;
-        }
-        .home-link {
-            display: inline-block;
-            background: #3498db;
-            color: white;
-            padding: 12px 30px;
-            text-decoration: none;
-            border-radius: 25px;
-            margin-top: 20px;
-            transition: background 0.3s ease;
-        }
-        .home-link:hover {
-            background: #2980b9;
-        }
-        .server-info {
-            margin-top: 30px;
-            padding-top: 20px;
-            border-top: 1px solid #ecf0f1;
-            color: #95a5a6;
-            font-size: 0.9em;
-        }
+        :root { --bg:#000; --fg:#00e676; --warn:#ffff00; --err:#ff5555; --border:#00ff66; }
+        html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font-family:"Courier New", monospace}
+        .screen{max-width:960px;margin:40px auto;border:1px solid var(--border);border-radius:6px;box-shadow:0 0 16px var(--border);padding:16px 18px;background:#000}
+        pre{background:#000;color:var(--fg);border:1px solid var(--border);border-radius:5px;box-shadow:0 0 10px var(--border);padding:10px;overflow-x:auto;line-height:1.35}
+        a{color:var(--warn);text-decoration:none}
+        a:hover{text-decoration:underline}
+        .details{margin:15px 0;padding:10px;border:1px solid var(--border);border-radius:5px;background:#001100}
+        .details ul{margin:10px 0;padding-left:20px}
+        .details li{margin:5px 0}
     </style>
 </head>
 <body>
-    <div class="error-container">
-        <div class="error-code">400</div>
-        <h1 class="error-title">Bad Request</h1>
-        <p class="error-message">
-            The server could not understand your request due to invalid syntax.
-        </p>
-        <div class="error-details">
+    <div class="screen">
+        <pre>
+██╗  ██╗ ██████╗  ██████╗ ██████╗ 
+██║  ██║ ██╔══██╗ ██╔══██╗ ██╔══██╗
+███████║ ██████╔╝ ██████╔╝ ██████╔╝
+╚════██║ ██╔══██╗ ██╔══██╗ ██╔══██╗
+     ██║ ██║  ██║ ██████╔╝ ██████╔╝
+     ╚═╝ ╚═╝  ╚═╝ ╚═════╝  ╚═════╝ 
+        </pre>
+        <pre>
+< HTTP/1.1 400 Bad Request
+< Content-Type: text/html; charset=utf-8
+< Connection: close
+        </pre>
+        <p>Error 400 — The request could not be understood by the server.</p>
+        
+        <div class="details">
             <strong>Common causes:</strong>
-            <ul style="text-align: left; margin: 10px 0;">
+            <ul>
                 <li>Invalid HTTP method</li>
                 <li>Malformed request headers</li>
                 <li>Incorrect request format</li>
                 <li>Missing required parameters</li>
             </ul>
         </div>
-        <a href="/" class="home-link">← Return to Home</a>
-        <div class="server-info">
-            <em>Localhost HTTP Server - Built with Rust</em>
-        </div>
+        
+        <p><a href="/">← back to /</a></p>
     </div>
 </body>
 </html>

@@ -181,54 +181,243 @@ redirect = "/"
   - **cgi_path**: CGI interpreter path
   - **redirect**: HTTP redirect destination
 
-## 🧪 Testing
+## 🧪 Complete Testing Guide
 
-### Manual Testing
+### 🚀 1. Server Startup Test
 
-**Basic functionality:**
+**Command:**
 ```bash
-# Test main page
+cargo run --release
+```
+
+**Expected Output:**
+```
+🚀 Starting Localhost HTTP Server v0.1.0
+📋 Loading configuration from: config/server.toml
+✅ Configuration loaded successfully
+🌐 Server starting on 127.0.0.1:8081
+🌐 Server starting on 127.0.0.1:8082
+📡 Listening on 127.0.0.1:8081
+📡 Listening on 127.0.0.1:8082
+Event loop started, waiting for connections...
+```
+
+### 🌐 2. Basic HTTP Tests
+
+**Test 2.1: Homepage (Port 8081)**
+```bash
 curl -i http://localhost:8081/
+```
+*Expected: 200 OK with beautiful terminal-themed HTML page*
 
-# Test file upload
-echo "test content" | curl -i -X POST -F "file=@-" http://localhost:8081/upload
+**Test 2.2: Homepage (Port 8082)**
+```bash
+curl -i http://localhost:8082/
+```
+*Expected: 200 OK with same content from different port*
 
-# Test directory listing
+### 📁 3. File Management Tests
+
+**Test 3.1: Create and Upload Test File**
+```bash
+echo "Hello World Test File" > test_upload.txt
+curl -i -X POST -F "file=@test_upload.txt" http://localhost:8081/upload
+```
+*Expected: 200 OK with "Upload successful! File saved as: upload_XXXXXXXXX.txt"*
+
+**Test 3.2: View Uploads Directory**
+```bash
 curl -i http://localhost:8081/uploads
+```
+*Expected: 200 OK with HTML directory listing showing uploaded files*
 
-# Test file download
-curl -i http://localhost:8081/uploads/upload_[timestamp].txt
+**Test 3.3: Download File**
+```bash
+curl -i http://localhost:8081/uploads/upload_XXXXXXXXX.txt
+```
+*Expected: 200 OK with file content "Hello World Test File"*
 
-# Test file deletion
-curl -i -X DELETE http://localhost:8081/uploads/upload_[timestamp].txt
+**Test 3.4: Delete File**
+```bash
+curl -i -X DELETE http://localhost:8081/uploads/upload_XXXXXXXXX.txt
+```
+*Expected: 200 OK with "File deleted successfully" message*
 
-# Test CGI execution
+### 🐍 4. CGI Script Tests
+
+**Test 4.1: GET CGI Script**
+```bash
 curl -i http://localhost:8081/cgi-bin/test.py
+```
+*Expected: 200 OK with HTML response from Python script*
 
-# Test error pages
-curl -i http://localhost:8081/nonexistent
+**Test 4.2: POST CGI Script**
+```bash
+curl -i -X POST -d "input=hello" http://localhost:8081/cgi-bin/test.py
+```
+*Expected: 200 OK with processed POST data in response*
+
+### 🚨 5. Error Testing (All Status Codes)
+
+**Test 5.1: 404 Not Found**
+```bash
+curl -i http://localhost:8081/does-not-exist
+```
+*Expected: 404 with beautiful terminal-themed error page and ASCII art*
+
+**Test 5.2: 405 Method Not Allowed**
+```bash
 curl -i -X PUT http://localhost:8081/
 ```
+*Expected: 405 with terminal-themed error page and Allow header*
 
-### Stress Testing
-
-Run the included stress test:
+**Test 5.3: 400 Bad Request**
 ```bash
-python simple_stress_test.py
+curl -i "http://localhost:8081/$(python -c 'print("a" * 10000)')"
+```
+*Expected: 400 with terminal-themed error page for oversized URL*
+
+**Test 5.4: 413 Request Entity Too Large**
+```bash
+python -c "with open('large_test.txt', 'w') as f: f.write('A' * 2500000)"
+curl -i -X POST --data-binary @large_test.txt http://localhost:8081/upload
+```
+*Expected: 413 with terminal-themed error page for large request*
+
+**Test 5.5: 403 Forbidden**
+*First, edit config/server.toml and change directory_listing = false for /uploads route, then restart server*
+```bash
+curl -i http://localhost:8081/uploads/
+```
+*Expected: 403 with terminal-themed error page for forbidden directory access*
+
+**Test 5.6: 500 Internal Server Error**
+```bash
+echo "print('Hello World'" > cgi-bin/broken.py  # Syntax error
+curl -i http://localhost:8081/cgi-bin/broken.py
+```
+*Expected: 500 with terminal-themed error page for CGI execution failure*
+
+### 🔄 6. Redirect Test
+
+**Test 6.1: HTTP Redirect**
+```bash
+curl -i http://localhost:8081/redirect-test
+```
+*Expected: 302 Found with Location header pointing to /*
+
+### 🌐 7. Virtual Host Testing
+
+**Test 7.1: Default Host Header**
+```bash
+curl -i -H "Host: localhost:8081" http://localhost:8081/
+```
+*Expected: 200 OK with proper routing*
+
+**Test 7.2: Different Host Header**
+```bash
+curl -i -H "Host: example.com" http://localhost:8081/
+```
+*Expected: 200 OK (server handles different host headers gracefully)*
+
+**Test 7.3: Missing Host Header**
+```bash
+curl -i -H "Host:" http://localhost:8081/
+```
+*Expected: Server handles gracefully (may return 400 or default behavior)*
+
+**Test 7.4: Port-based Routing**
+```bash
+curl -i -H "Host: localhost:8081" http://localhost:8081/
+curl -i -H "Host: localhost:8082" http://localhost:8082/
+```
+*Expected: Both work with proper port-based virtual hosting*
+
+### 📦 8. Chunked Transfer Encoding Test
+
+**Test 8.1: Chunked Upload**
+```bash
+python test_chunked.py
+```
+*Expected: 200 OK with successful chunked data processing*
+
+**Create test_chunked.py if not exists:**
+```python
+import socket
+
+request = (
+    "POST /upload HTTP/1.1\r\n"
+    "Host: localhost:8081\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "\r\n"
+    "5\r\n"
+    "hello\r\n"
+    "5\r\n"
+    "world\r\n"
+    "0\r\n"
+    "\r\n"
+)
+
+sock = socket.socket()
+sock.connect(('localhost', 8081))
+sock.send(request.encode())
+response = sock.recv(4096).decode()
+print(response)
+sock.close()
 ```
 
-**Expected Results:**
-- **Availability**: 100% (exceeds 99.5% requirement)
-- **Response Times**: 2-5 seconds under load
-- **Stability**: No crashes or memory leaks
-- **Concurrency**: Handles 15+ concurrent users
+### 🔄 9. Duplicate Port Handling Test
+
+**Test 9.1: Add Duplicate Port to Config**
+*Add duplicate port entry to config/server.toml:*
+```toml
+[[servers]]
+host = "127.0.0.1"
+port = 8081  # Duplicate port
+server_name = "duplicate"
+```
+
+**Test 9.2: Restart Server**
+```bash
+cargo run --release
+```
+*Expected: Server starts gracefully, skips duplicate port with warning message*
+
+### 🧪 10. Stress Testing with siege
+
+run siege -b http://172.20.176.1:8081/ in wsl and wait then ctrl + c to see the results
+
+*Expected: All requests complete successfully without server crashes with 100% availability, no memory leaks, stable performance*
+
+### ✅ Success Criteria
+
+**🎯 ALL TESTS PASS IF:**
+- ✅ Server starts without errors on both ports
+- ✅ All HTTP status codes return correctly (200, 400, 403, 404, 405, 413, 500)
+- ✅ File upload/download/delete operations work perfectly
+- ✅ CGI scripts execute with proper environment variables
+- ✅ All error pages display beautiful terminal theme with ASCII art
+- ✅ Virtual hosting works with different host headers
+- ✅ Chunked transfer encoding processes correctly
+- ✅ Duplicate port configuration handled gracefully
+- ✅ No crashes or memory leaks under concurrent load
+- ✅ Redirects work with proper HTTP status codes
+- ✅ Session management with cookies functions correctly
 
 ### Browser Testing
 
-Open in web browser:
-- http://localhost:8081/ - Main page
-- http://localhost:8081/uploads - File management
-- http://localhost:8081/cgi-bin/test.py - Dynamic content
+**Open in web browser for visual verification:**
+- http://localhost:8081/ - Main terminal-themed interface
+- http://localhost:8081/uploads - File management interface  
+- http://localhost:8081/cgi-bin/test.py - Dynamic CGI content
+- http://localhost:8082/ - Secondary port verification
+
+**Expected Results:**
+- **Availability**: 100% (exceeds 99.5% requirement)
+- **Response Times**: <100ms for static files, 2-5s for CGI
+- **Stability**: No crashes or memory leaks
+- **Concurrency**: Handles 15+ concurrent users
+- **Error Handling**: Beautiful terminal-themed error pages for all status codes
 
 ## 📊 Performance
 
@@ -282,147 +471,11 @@ Open in web browser:
 - **Error Information**: Minimal error disclosure
 - **CGI Sandboxing**: Safe process execution
 
-## 🚀 Production Deployment
-
 ### System Requirements
 - Linux/Windows/macOS
 - 512MB RAM minimum
 - 100MB disk space
 - Network connectivity
-
-### Deployment Steps
-
-1. **Build release binary:**
-   ```bash
-   cargo build --release
-   ```
-
-2. **Copy files to server:**
-   ```bash
-   scp -r target/release/localhost config/ www/ errors/ cgi-bin/ server:/opt/localhost/
-   ```
-
-3. **Set permissions:**
-   ```bash
-   chmod +x /opt/localhost/localhost
-   chmod +x /opt/localhost/cgi-bin/*.py
-   ```
-
-4. **Create systemd service:**
-   ```ini
-   [Unit]
-   Description=Rust HTTP Server
-   After=network.target
-
-   [Service]
-   Type=simple
-   User=www-data
-   WorkingDirectory=/opt/localhost
-   ExecStart=/opt/localhost/localhost
-   Restart=always
-
-   [Install]
-   WantedBy=multi-user.target
-   ```
-
-5. **Start service:**
-   ```bash
-   sudo systemctl enable localhost-http
-   sudo systemctl start localhost-http
-   ```
-
-## 🐛 Troubleshooting
-
-### Common Issues
-
-**Server won't start:**
-- Check port availability: `netstat -tulpn | grep :8081`
-- Verify configuration syntax: `cargo check`
-- Check file permissions
-
-**CGI scripts not executing:**
-- Verify Python installation: `python3 --version`
-- Check script permissions: `chmod +x cgi-bin/*.py`
-- Review CGI path in configuration
-
-**File uploads failing:**
-- Check upload directory permissions
-- Verify client_max_body_size setting
-- Monitor disk space
-
-**Performance issues:**
-- Monitor system resources: `htop`
-- Check connection limits
-- Review error logs
-
-### Debug Mode
-
-Enable debug logging:
-```bash
-RUST_LOG=debug cargo run
-```
-
-## 📈 Monitoring
-
-### Health Checks
-```bash
-# Basic health check
-curl -f http://localhost:8081/ || echo "Server down"
-
-# Performance monitoring
-curl -w "@curl-format.txt" -o /dev/null -s http://localhost:8081/
-```
-
-### Log Analysis
-Monitor server logs for:
-- Connection patterns
-- Error frequencies
-- Response times
-- Resource usage
-
-## 🤝 Contributing
-
-### Development Setup
-
-1. **Fork and clone:**
-   ```bash
-   git clone <your-fork>
-   cd localhost
-   ```
-
-2. **Install development dependencies:**
-   ```bash
-   cargo install cargo-watch
-   cargo install cargo-audit
-   ```
-
-3. **Run tests:**
-   ```bash
-   cargo test
-   cargo audit
-   ```
-
-4. **Development server:**
-   ```bash
-   cargo watch -x run
-   ```
-
-### Code Style
-- Follow Rust standard formatting: `cargo fmt`
-- Run clippy lints: `cargo clippy`
-- Add tests for new features
-- Update documentation
-
-## 📄 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## 🙏 Acknowledgments
-
-- Rust community for excellent documentation
-- HTTP/1.1 RFC specifications
-- epoll system call documentation
-- CGI specification authors
 
 ## ❓ Frequently Asked Questions (FAQ)
 
@@ -469,15 +522,5 @@ A: Set `directory_listing = true` or `false` in your route configuration:
 path = "/uploads"
 directory_listing = false  # Disable directory browsing
 ```
-
-## 📞 Support
-
-For issues and questions:
-- Create GitHub issues for bugs
-- Check documentation first
-- Review configuration examples
-- Test with minimal setup
-
----
 
 **Built with ❤️ in Rust** 🦀

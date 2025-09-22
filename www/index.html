@@ -1,62 +1,178 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Localhost HTTP Server</title>
-    <style>
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            max-width: 800px;
-            margin: 50px auto;
-            padding: 20px;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            line-height: 1.6;
-        }
-        .container {
-            background: rgba(255, 255, 255, 0.1);
-            padding: 40px;
-            border-radius: 15px;
-            backdrop-filter: blur(10px);
-            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
-        }
-        h1 {
-            text-align: center;
-            margin-bottom: 30px;
-            font-size: 2.5em;
-            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.3);
-        }
-        .status {
-            background: rgba(0, 255, 0, 0.2);
-            padding: 15px;
-            border-radius: 8px;
-            margin: 20px 0;
-            border-left: 4px solid #00ff00;
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Localhost HTTP Server • Terminal</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💻</text></svg>">
+  <style>
+    :root {
+      --bg: #000000;
+      --fg: #00e676; /* Softer neon green for text */
+      --warn: #ffff00;
+      --err: #ff5555;
+      --border: #00ff66; /* Slightly brighter border/glow */
+    }
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: "Courier New", Courier, monospace;
+    }
+    .screen {
+      max-width: 960px;
+      margin: 40px auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      box-shadow: 0 0 16px var(--border);
+      padding: 16px 18px;
+      background: #000;
+    }
+    h1, h2 { margin: 0 0 10px 0; font-weight: 600; }
+    .cursor { animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+    a { color: var(--warn); text-decoration: none; }
+    a:hover { color: var(--err); }
+    .sep { border-top: 1px solid var(--border); margin: 16px 0; opacity: 0.6; }
+    pre {
+      background: #000;
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      box-shadow: 0 0 10px var(--border);
+      padding: 10px;
+      overflow-x: auto;
+    }
+    .small { font-size: 0.95em; opacity: 0.9; }
+    input[type="text"], input[type="file"], select, button {
+      font-family: inherit; font-size: 1em; color: var(--fg); background: #000; border: 1px solid var(--border);
+      padding: 6px 8px; border-radius: 4px; margin-right: 8px;
+    }
+    button { cursor: pointer; }
+    button:hover { background: var(--border); color: #000; }
+    label { display: inline-block; margin: 6px 0; }
+    .test-section { margin: 20px 0; padding: 15px; border: 1px solid var(--border); border-radius: 5px; background: #001100; }
+  </style>
 </head>
 <body>
-    <div class="container">
-        <h1>🚀 Localhost HTTP Server</h1>
-        
-        <div class="status">
-            <strong>✅ Server Status:</strong> Running successfully!
-        </div>
-        
-        <p>Welcome to your custom HTTP/1.1 server built in Rust!</p>
-        
-        <p><strong>Features:</strong></p>
-        <ul>
-            <li>Multi-port support (8082, 8081)</li>
-            <li>Event-driven architecture</li>
-            <li>Cross-platform compatibility</li>
-            <li>Static file serving</li>
-        </ul>
-        
-        <p style="text-align: center; margin-top: 40px;">
-            <em>Built with ❤️ in Rust</em>
-        </p>
+  <div class="screen">
+    <h1>localhost$ <span class="cursor">_</span></h1>
+    <div class="small">HTTP/1.1 • single-thread • non-blocking • <span style="color: var(--border);">✅ online</span></div>
+
+    <div class="sep"></div>
+
+    <h2># Quick Navigation</h2>
+    <div class="small">
+      <a href="/">/</a> ·
+      <a href="/uploads">/uploads</a> ·
+      <a href="/cgi-bin/test.py">/cgi-bin/test.py</a> ·
+      <a href="/redirect-test">/redirect-test</a> ·
+      <a href="/does-not-exist">/does-not-exist</a> ·
     </div>
+
+    <div class="sep"></div>
+
+    <h2># File Upload System</h2>
+    <div class="test-section">
+      <form method="POST" action="/upload" enctype="multipart/form-data">
+        <label>📁 Choose file to upload:</label><br>
+        <input type="file" name="file" required>
+        <button type="submit">🚀 Upload File</button>
+        <div class="small">→ Results appear at <a href="/uploads">/uploads</a></div>
+      </form>
+      
+      <div class="small" style="margin-top: 10px;">
+        <strong>Test 413 Error (Terminal):</strong><br>
+        1. Create large file: <code>python -c "with open('large_test.txt', 'w') as f: f.write('A' * 2500000)"</code><br>
+        2. Upload to server: <code>curl -i -X POST --data-binary @large_test.txt http://localhost:8081/upload</code><br>
+        3. You will see the 413 error page
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <h2># CGI Script Testing</h2>
+    <div class="test-section">
+      <form method="POST" action="/cgi-bin/test.py">
+        <label>💻 Input for CGI script:</label><br>
+        <input type="text" name="input" placeholder="hello world" style="width: 300px;">
+        <button type="submit">▶️ Execute CGI</button>
+      </form>
+      
+      <div class="small" style="margin-top: 10px;">
+        Available scripts: 
+        <a href="/cgi-bin/test.py">test.py</a> ·
+        <a href="/cgi-bin/echo.py">echo.py</a> ·
+        <a href="/cgi-bin/simple.py">simple.py</a>
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <h2># Error Testing</h2>
+    <div class="test-section">
+      <div class="small">
+        <strong>🔴 404 Not Found:</strong> <a href="/does-not-exist">Test 404 Error</a><br>
+        <strong>🔄 302 Redirect:</strong> <a href="/redirect-test">Test Redirect</a><br>
+        <strong>🚫 405 Method Not Allowed:</strong> 
+        <a href="javascript:fetch('/', {method: 'PUT'}).then(r => r.text()).then(html => {document.open(); document.write(html); document.close();})">Test 405 (PUT)</a> ·
+        <a href="javascript:fetch('/uploads', {method: 'POST'}).then(r => r.text()).then(html => {document.open(); document.write(html); document.close();})">Test 405 (POST)</a><br>
+        <strong>📏 413 Too Large:</strong> Use file upload above with large files<br>
+        <strong>❌ 400 Bad Request:</strong> 
+        <a href="javascript:fetch('/', {method: 'INVALID'}).then(r => r.text()).then(html => {document.open(); document.write(html); document.close();})">Test 400</a>
+      </div>
+      
+      <div class="small" style="margin-top: 15px; border-top: 1px solid var(--border); padding-top: 10px;">
+        <strong>🔧 Terminal Error Testing:</strong><br>
+        <strong>405 Method Not Allowed:</strong> <code>curl -i -X PUT http://localhost:8081/</code><br>
+        <strong>400 Bad Request:</strong> <code>curl -i "http://localhost:8081/$(python -c 'print("a" * 10000)')"</code> or <code>curl -i -X INVALID http://localhost:8081/</code><br>
+        <strong>403 Forbidden:</strong> <code>curl -i http://localhost:8081/uploads/</code> (set directory_listing=false in config)<br>
+        <strong>500 Internal Error:</strong> <code>curl -i http://localhost:8081/cgi-bin/broken.py</code>
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <h2># File Management</h2>
+    <div class="test-section">
+      <div class="small">
+        <strong>📂 Directory Listing:</strong> <a href="/uploads">View Uploaded Files</a><br>
+        <strong>🗑️ Delete Files:</strong> Use DELETE method on individual files in /uploads<br>
+        <strong>⬇️ Download Files:</strong> Click any file in the uploads directory
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <h2># Virtual Host Testing</h2>
+    <div class="test-section">
+      <div class="small">
+        <strong>🌐 Port 8081:</strong> <a href="http://localhost:8081/" target="_blank">localhost:8081</a><br>
+        <strong>🌐 Port 8082:</strong> <a href="http://localhost:8082/" target="_blank">localhost:8082</a><br>
+        <strong>🔧 Host Headers:</strong> Try different Host headers in DevTools
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <h2># HTTP Traffic Sample</h2>
+    <pre>
+> GET / HTTP/1.1
+> Host: localhost:8081
+> Connection: keep-alive
+> User-Agent: Mozilla/5.0...
+< HTTP/1.1 200 OK
+< Content-Type: text/html; charset=utf-8
+< Content-Length: 4096
+< Connection: close
+    </pre>
+
+    <div class="small">
+      💡 <strong>Pro Tip:</strong> Open DevTools → Network tab to inspect raw HTTP headers and responses<br>
+      🔧 <strong>Advanced:</strong> Use curl for command-line testing: <code>curl -i http://localhost:8081/</code>
+    </div>
+  </div>
 </body>
 </html>
